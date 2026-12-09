@@ -1,0 +1,925 @@
+//! Thao tác file: sao chép/di chuyển có tiến độ (chạy nền), Thùng rác theo chuẩn
+//! freedesktop, xoá, tạo thư mục, đổi tên, mở file, "Mở bằng", mở terminal.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::places;
+
+// ───────────────────────── Tên file ─────────────────────────
+
+/// Tạo tên chưa tồn tại trong `dir`: "a.txt" → "a (1).txt".
+pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+    let (stem, ext) = split_ext(name);
+    for i in 1.. {
+        let n = if ext.is_empty() { format!("{stem} ({i})") } else { format!("{stem} ({i}).{ext}") };
+        let p = dir.join(n);
+        if fs::symlink_metadata(&p).is_err() {
+            return p;
+        }
+    }
+    unreachable!()
+}
+
+/// Tách phần tên và phần mở rộng (giữ ".tar.gz" nguyên vẹn, bỏ qua file ẩn).
+pub fn split_ext(name: &str) -> (&str, &str) {
+    let body_start = if name.starts_with('.') { 1 } else { 0 };
+    for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if name.len() > compound.len() + body_start && name.ends_with(compound) {
+            let i = name.len() - compound.len();
+            return (&name[..i], &name[i + 1..]);
+        }
+    }
+    match name[body_start..].rfind('.') {
+        Some(i) if i > 0 => (&name[..body_start + i], &name[body_start + i + 1..]),
+        _ => (name, ""),
+    }
+}
+
+pub fn validate_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Tên không được để trống".into());
+    }
+    if name == "." || name == ".." {
+        return Err("Tên không hợp lệ".into());
+    }
+    if name.contains('/') {
+        return Err("Tên không được chứa ký tự \"/\"".into());
+    }
+    Ok(())
+}
+
+pub fn rename(from: &Path, new_name: &str) -> Result<PathBuf, String> {
+    validate_name(new_name)?;
+    let to = from.with_file_name(new_name);
+    if to != from && fs::symlink_metadata(&to).is_ok() {
+        return Err(format!("\"{new_name}\" đã tồn tại"));
+    }
+    fs::rename(from, &to).map_err(|e| e.to_string())?;
+    Ok(to)
+}
+
+pub fn create_folder(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let p = unique_name(dir, name);
+    fs::create_dir(&p).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let p = unique_name(dir, name);
+    fs::File::create_new(&p).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+pub fn create_link(target: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let p = unique_name(dir, &name);
+    std::os::unix::fs::symlink(target, &p).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+// ───────────────────────── Thùng rác ─────────────────────────
+
+fn trash_dirs() -> (PathBuf, PathBuf) {
+    let base = places::data_home().join("Trash");
+    (base.join("files"), base.join("info"))
+}
+
+fn url_encode_path(p: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for &b in p.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 3 <= b.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Một mục đã chuyển vào thùng rác (để hoàn tác).
+#[derive(Clone, Debug)]
+pub struct Trashed {
+    pub original: PathBuf,
+    pub trashed: PathBuf,
+    pub info: PathBuf,
+}
+
+/// Chuyển một file/thư mục vào thùng rác (~/.local/share/Trash).
+pub fn move_to_trash(path: &Path) -> Result<Trashed, String> {
+    let (files, info) = trash_dirs();
+    fs::create_dir_all(&files).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap().join(path) };
+    let name = abs.file_name().ok_or("Đường dẫn không hợp lệ")?.to_string_lossy().to_string();
+    // Đặt chỗ file .trashinfo một cách nguyên tử để tránh trùng tên.
+    let (stem, ext) = split_ext(&name);
+    let mut i = 0;
+    let (target, info_path) = loop {
+        let n = match (i, ext.is_empty()) {
+            (0, _) => name.clone(),
+            (_, true) => format!("{stem}.{i}"),
+            (_, false) => format!("{stem}.{i}.{ext}"),
+        };
+        let ip = info.join(format!("{n}.trashinfo"));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&ip) {
+            Ok(mut f) => {
+                let date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
+                let _ = write!(f, "[Trash Info]\nPath={}\nDeletionDate={}\n", url_encode_path(&abs), date);
+                break (files.join(&n), ip);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => i += 1,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    if let Err(e) = fs::rename(&abs, &target) {
+        if e.raw_os_error() == Some(libc::EXDEV) {
+            // Khác phân vùng: sao chép rồi xoá.
+            let cancel = AtomicBool::new(false);
+            let prog = Progress::default();
+            if let Err(err) = copy_recursive(&abs, &target, &cancel, &prog) {
+                let _ = fs::remove_file(&info_path);
+                return Err(err);
+            }
+            remove_recursive(&abs).map_err(|e| e.to_string())?;
+        } else {
+            let _ = fs::remove_file(&info_path);
+            return Err(e.to_string());
+        }
+    }
+    Ok(Trashed { original: abs, trashed: target, info: info_path })
+}
+
+pub fn trash_original_path(info_dir: &Path, name: &str) -> Option<PathBuf> {
+    let s = fs::read_to_string(info_dir.join(format!("{name}.trashinfo"))).ok()?;
+    s.lines()
+        .find_map(|l| l.strip_prefix("Path="))
+        .map(|p| PathBuf::from(url_decode(p)))
+}
+
+/// Khôi phục file từ thùng rác về vị trí gốc.
+pub fn restore_from_trash(trashed: &Path) -> Result<PathBuf, String> {
+    let (_, info) = trash_dirs();
+    let name = trashed.file_name().ok_or("?")?.to_string_lossy().to_string();
+    let orig = trash_original_path(&info, &name).ok_or("Không tìm thấy thông tin vị trí gốc")?;
+    let dest = if fs::symlink_metadata(&orig).is_ok() {
+        unique_name(orig.parent().unwrap_or(Path::new("/")), &orig.file_name().unwrap().to_string_lossy())
+    } else {
+        orig
+    };
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    move_path(trashed, &dest)?;
+    let _ = fs::remove_file(info.join(format!("{name}.trashinfo")));
+    Ok(dest)
+}
+
+pub fn undo_trash(t: &Trashed) -> Result<(), String> {
+    if let Some(parent) = t.original.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    move_path(&t.trashed, &t.original)?;
+    let _ = fs::remove_file(&t.info);
+    Ok(())
+}
+
+pub fn empty_trash() -> Result<(), String> {
+    let (files, info) = trash_dirs();
+    for d in [&files, &info] {
+        if let Ok(rd) = fs::read_dir(d) {
+            for e in rd.flatten() {
+                let _ = remove_recursive(&e.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn trash_is_empty() -> bool {
+    fs::read_dir(trash_dirs().0).map(|mut r| r.next().is_none()).unwrap_or(true)
+}
+
+pub fn is_in_trash(p: &Path) -> bool {
+    p.starts_with(trash_dirs().0)
+}
+
+// ───────────────────────── Xoá ─────────────────────────
+
+pub fn remove_recursive(p: &Path) -> std::io::Result<()> {
+    let md = fs::symlink_metadata(p)?;
+    if md.is_dir() {
+        fs::remove_dir_all(p)
+    } else {
+        fs::remove_file(p)
+    }
+}
+
+// ───────────────────────── Sao chép / di chuyển ─────────────────────────
+
+/// Tiến độ một tác vụ, chia sẻ giữa luồng nền và UI.
+#[derive(Default)]
+pub struct Progress {
+    pub total_bytes: AtomicU64,
+    pub done_bytes: AtomicU64,
+    pub total_files: AtomicU64,
+    pub done_files: AtomicU64,
+    pub current: Mutex<String>,
+}
+
+fn move_path(from: &Path, to: &Path) -> Result<(), String> {
+    move_path_with(from, to, &AtomicBool::new(false), &Progress::default())
+}
+
+/// Đổi tên (tức thì nếu cùng phân vùng); khác phân vùng thì sao chép nhanh rồi xoá nguồn.
+fn move_path_with(from: &Path, to: &Path, cancel: &AtomicBool, prog: &Progress) -> Result<(), String> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            copy_recursive(from, to, cancel, prog)?;
+            remove_recursive(from).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Sao chép đệ quy bằng bộ máy tốc độ cao (xem `copier`).
+pub fn copy_recursive(from: &Path, to: &Path, cancel: &AtomicBool, prog: &Progress) -> Result<(), String> {
+    crate::copier::copy_tree(from, to, cancel, prog).map_err(|errs| {
+        if errs.iter().any(|e| e == crate::copier::CANCELLED) {
+            crate::copier::CANCELLED.to_string()
+        } else {
+            errs.join("\n")
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TransferKind {
+    Copy,
+    Move,
+    Link,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConflictPolicy {
+    /// Giữ cả hai (đổi tên mục mới).
+    Rename,
+    Overwrite,
+    Skip,
+}
+
+/// Kết quả: các cặp (nguồn, đích) đã thực hiện — dùng cho hoàn tác.
+pub fn transfer(
+    kind: TransferKind,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    prog: &Progress,
+) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+    let mut done = Vec::new();
+    let mut errors = Vec::new();
+    if kind != TransferKind::Copy {
+        prog.total_files.store(sources.len() as u64, Ordering::Relaxed);
+    }
+    for src in sources {
+        if cancel.load(Ordering::Relaxed) {
+            errors.push("Đã huỷ".into());
+            break;
+        }
+        let Some(name) = src.file_name() else { continue };
+        let name = name.to_string_lossy().to_string();
+        let mut dest = dest_dir.join(&name);
+        let same_dir = src.parent() == Some(dest_dir);
+        if kind == TransferKind::Move && same_dir {
+            continue;
+        }
+        if fs::symlink_metadata(&dest).is_ok() {
+            match policy {
+                ConflictPolicy::Skip if !same_dir => continue,
+                ConflictPolicy::Overwrite if !same_dir => {
+                    if let Err(e) = remove_recursive(&dest) {
+                        errors.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                }
+                _ => dest = unique_name(dest_dir, &name),
+            }
+        }
+        let r = match kind {
+            TransferKind::Copy => copy_recursive(src, &dest, cancel, prog),
+            TransferKind::Move => {
+                if dest.starts_with(src) {
+                    Err("Không thể di chuyển thư mục vào chính nó".into())
+                } else {
+                    let r = move_path_with(src, &dest, cancel, prog);
+                    prog.done_files.fetch_add(1, Ordering::Relaxed);
+                    r
+                }
+            }
+            TransferKind::Link => {
+                std::os::unix::fs::symlink(src, &dest).map_err(|e| e.to_string())
+            }
+        };
+        match r {
+            Ok(()) => done.push((src.clone(), dest)),
+            Err(e) => {
+                if e == crate::copier::CANCELLED {
+                    let _ = remove_recursive(&dest);
+                }
+                errors.push(format!("{name}: {e}"));
+            }
+        }
+    }
+    (done, errors)
+}
+
+/// Các mục nguồn sẽ bị trùng tên tại thư mục đích.
+pub fn conflicts(sources: &[PathBuf], dest_dir: &Path) -> Vec<PathBuf> {
+    sources
+        .iter()
+        .filter(|s| s.parent() != Some(dest_dir))
+        .filter_map(|s| s.file_name().map(|n| dest_dir.join(n)))
+        .filter(|d| fs::symlink_metadata(d).is_ok())
+        .collect()
+}
+
+// ───────────────────────── Hoàn tác ─────────────────────────
+
+#[derive(Clone, Debug)]
+pub enum UndoOp {
+    Rename { from: PathBuf, to: PathBuf },
+    Create { path: PathBuf },
+    Copy { created: Vec<PathBuf> },
+    Move { pairs: Vec<(PathBuf, PathBuf)> },
+    Trash { items: Vec<Trashed> },
+}
+
+impl UndoOp {
+    pub fn label(&self) -> &'static str {
+        match self {
+            UndoOp::Rename { .. } => "Hoàn tác: Đổi tên",
+            UndoOp::Create { .. } => "Hoàn tác: Tạo mới",
+            UndoOp::Copy { .. } => "Hoàn tác: Sao chép",
+            UndoOp::Move { .. } => "Hoàn tác: Di chuyển",
+            UndoOp::Trash { .. } => "Hoàn tác: Chuyển vào Thùng rác",
+        }
+    }
+
+    pub fn undo(&self) -> Result<(), String> {
+        match self {
+            UndoOp::Rename { from, to } => fs::rename(to, from).map_err(|e| e.to_string()),
+            UndoOp::Create { path } => move_to_trash(path).map(|_| ()),
+            UndoOp::Copy { created } => {
+                for p in created {
+                    move_to_trash(p)?;
+                }
+                Ok(())
+            }
+            UndoOp::Move { pairs } => {
+                for (src, dst) in pairs.iter().rev() {
+                    move_path(dst, src)?;
+                }
+                Ok(())
+            }
+            UndoOp::Trash { items } => {
+                for t in items {
+                    undo_trash(t)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+// ───────────────────────── Mở file / ứng dụng ─────────────────────────
+
+fn spawn_detached(mut cmd: Command) -> Result<(), String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub fn open_default(path: &Path) -> Result<(), String> {
+    let mut c = Command::new("xdg-open");
+    c.arg(path);
+    spawn_detached(c)
+}
+
+fn which(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+pub fn open_terminal(dir: &Path) -> Result<(), String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(t) = std::env::var("TERMINAL") {
+        candidates.push(t);
+    }
+    candidates.extend(
+        ["konsole", "gnome-terminal", "cosmic-term", "kitty", "alacritty", "wezterm", "xfce4-terminal", "tilix", "x-terminal-emulator", "xterm"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    for t in candidates {
+        if which(&t) {
+            let mut c = Command::new(&t);
+            c.current_dir(dir);
+            if t == "konsole" {
+                c.arg("--workdir").arg(dir);
+            }
+            return spawn_detached(c);
+        }
+    }
+    Err("Không tìm thấy trình giả lập terminal".into())
+}
+
+/// Một ứng dụng đọc từ file .desktop.
+#[derive(Clone, Debug)]
+pub struct AppInfo {
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    pub icon: String,
+    pub terminal: bool,
+}
+
+struct AppIndex {
+    by_mime: HashMap<String, Vec<Arc<AppInfo>>>,
+    defaults: HashMap<String, String>,
+}
+
+static APPS: OnceLock<AppIndex> = OnceLock::new();
+
+fn app_dirs() -> Vec<PathBuf> {
+    let mut v = vec![places::data_home().join("applications")];
+    let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    for d in sys.split(':').filter(|d| !d.is_empty()) {
+        v.push(PathBuf::from(d).join("applications"));
+    }
+    v.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    v
+}
+
+fn parse_desktop(path: &Path, id: String) -> Option<(AppInfo, Vec<String>)> {
+    let s = fs::read_to_string(path).ok()?;
+    let mut in_entry = false;
+    let (mut name, mut name_vi, mut exec, mut icon, mut mimes) = (None, None, None, String::new(), Vec::new());
+    let mut terminal = false;
+    for line in s.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k.trim() {
+            "Name" => name = Some(v.to_string()),
+            "Name[vi]" => name_vi = Some(v.to_string()),
+            "Exec" => exec = Some(v.to_string()),
+            "Icon" => icon = v.to_string(),
+            "MimeType" => mimes = v.split(';').filter(|m| !m.is_empty()).map(String::from).collect(),
+            "Terminal" => terminal = v.trim() == "true",
+            "NoDisplay" | "Hidden" if v.trim() == "true" => return None,
+            "Type" if v.trim() != "Application" => return None,
+            _ => {}
+        }
+    }
+    Some((AppInfo { id, name: name_vi.or(name)?, exec: exec?, icon, terminal }, mimes))
+}
+
+fn build_index() -> AppIndex {
+    let mut by_mime: HashMap<String, Vec<Arc<AppInfo>>> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in app_dirs() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("desktop") {
+                continue;
+            }
+            let id = e.file_name().to_string_lossy().to_string();
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some((app, mimes)) = parse_desktop(&p, id) {
+                let app = Arc::new(app);
+                for m in mimes {
+                    by_mime.entry(m).or_default().push(app.clone());
+                }
+            }
+        }
+    }
+    // Ứng dụng mặc định từ mimeapps.list.
+    let mut defaults = HashMap::new();
+    let mut lists = vec![places::config_home().join("mimeapps.list"), places::data_home().join("applications/mimeapps.list")];
+    lists.push(PathBuf::from("/usr/share/applications/mimeapps.list"));
+    lists.push(PathBuf::from("/usr/share/applications/defaults.list"));
+    for l in lists {
+        let Ok(s) = fs::read_to_string(&l) else { continue };
+        let mut sect = "";
+        for line in s.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                sect = if line == "[Default Applications]" { "d" } else { "" };
+                continue;
+            }
+            if sect != "d" {
+                continue;
+            }
+            if let Some((m, apps)) = line.split_once('=') {
+                if let Some(first) = apps.split(';').find(|a| !a.is_empty()) {
+                    defaults.entry(m.to_string()).or_insert_with(|| first.to_string());
+                }
+            }
+        }
+    }
+    AppIndex { by_mime, defaults }
+}
+
+/// Khởi tạo chỉ mục ứng dụng trên luồng nền (gọi lúc khởi động).
+pub fn warm_app_index() {
+    std::thread::spawn(|| {
+        APPS.get_or_init(build_index);
+    });
+}
+
+/// Danh sách ứng dụng có thể mở loại MIME này (mặc định đứng đầu).
+pub fn apps_for_mime(mime: &str, parent: Option<&str>) -> Vec<Arc<AppInfo>> {
+    let idx = APPS.get_or_init(build_index);
+    let mut v: Vec<Arc<AppInfo>> = Vec::new();
+    for m in [Some(mime), parent].into_iter().flatten() {
+        if let Some(list) = idx.by_mime.get(m) {
+            for a in list {
+                if !v.iter().any(|x| x.id == a.id) {
+                    v.push(a.clone());
+                }
+            }
+        }
+    }
+    if let Some(def) = idx.defaults.get(mime) {
+        if let Some(pos) = v.iter().position(|a| &a.id == def) {
+            let a = v.remove(pos);
+            v.insert(0, a);
+        }
+    }
+    v
+}
+
+/// Chạy ứng dụng với danh sách file (thay thế mã %f %F %u %U của Exec).
+pub fn launch_app(app: &AppInfo, files: &[PathBuf]) -> Result<(), String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut used = false;
+    for tok in shell_split(&app.exec) {
+        match tok.as_str() {
+            "%f" | "%u" => {
+                if let Some(f) = files.first() {
+                    args.push(f.to_string_lossy().into());
+                }
+                used = true;
+            }
+            "%F" | "%U" => {
+                args.extend(files.iter().map(|f| f.to_string_lossy().to_string()));
+                used = true;
+            }
+            "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+            t => args.push(t.replace("%%", "%")),
+        }
+    }
+    if !used {
+        args.extend(files.iter().map(|f| f.to_string_lossy().to_string()));
+    }
+    if args.is_empty() {
+        return Err("Lệnh Exec rỗng".into());
+    }
+    let mut c = if app.terminal {
+        let mut c = Command::new("x-terminal-emulator");
+        c.arg("-e");
+        c.args(&args);
+        c
+    } else {
+        let mut c = Command::new(&args[0]);
+        c.args(&args[1..]);
+        c
+    };
+    if let Some(dir) = files.first().and_then(|f| f.parent()) {
+        c.current_dir(dir);
+    }
+    spawn_detached(c)
+}
+
+fn shell_split(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quote = !quote,
+            '\\' if quote => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            ' ' if !quote => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Đọc danh sách đường dẫn từ chuỗi clipboard (text/uri-list hoặc đường dẫn tuyệt đối).
+pub fn parse_clipboard_paths(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            if let Some(rest) = l.strip_prefix("file://") {
+                Some(PathBuf::from(url_decode(rest)))
+            } else if l.starts_with('/') {
+                Some(PathBuf::from(l))
+            } else {
+                None
+            }
+        })
+        .filter(|p| fs::symlink_metadata(p).is_ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kdefiles-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn ext_split() {
+        assert_eq!(split_ext("a.txt"), ("a", "txt"));
+        assert_eq!(split_ext("a.tar.gz"), ("a", "tar.gz"));
+        assert_eq!(split_ext(".bashrc"), (".bashrc", ""));
+        assert_eq!(split_ext("noext"), ("noext", ""));
+    }
+
+    #[test]
+    fn unique_and_transfer_and_undo() {
+        let d = tmp("xfer");
+        let src = d.join("src");
+        let dst = d.join("dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.txt"), b"hello").unwrap();
+        fs::write(src.join("sub/b.txt"), b"world").unwrap();
+        assert_eq!(unique_name(&src, "a.txt"), src.join("a (1).txt"));
+
+        let cancel = AtomicBool::new(false);
+        let prog = Progress::default();
+        let (done, errs) = transfer(TransferKind::Copy, &[src.join("a.txt"), src.join("sub")], &dst, ConflictPolicy::Rename, &cancel, &prog);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(done.len(), 2);
+        assert_eq!(fs::read(dst.join("sub/b.txt")).unwrap(), b"world");
+        assert_eq!(prog.done_files.load(Ordering::Relaxed), 2);
+
+        // Trùng tên → giữ cả hai.
+        let (done2, _) = transfer(TransferKind::Copy, &[src.join("a.txt")], &dst, ConflictPolicy::Rename, &cancel, &prog);
+        assert_eq!(done2[0].1, dst.join("a (1).txt"));
+        // Bỏ qua.
+        let (done3, _) = transfer(TransferKind::Copy, &[src.join("a.txt")], &dst, ConflictPolicy::Skip, &cancel, &prog);
+        assert!(done3.is_empty());
+
+        // Di chuyển + hoàn tác.
+        let (moved, _) = transfer(TransferKind::Move, &[src.join("a.txt")], &d, ConflictPolicy::Rename, &cancel, &prog);
+        assert!(d.join("a.txt").exists() && !src.join("a.txt").exists());
+        UndoOp::Move { pairs: moved }.undo().unwrap();
+        assert!(src.join("a.txt").exists());
+
+        // Không cho chép thư mục vào chính nó.
+        let (_, e) = transfer(TransferKind::Copy, &[src.clone()], &src.join("sub"), ConflictPolicy::Rename, &cancel, &prog);
+        assert!(!e.is_empty());
+
+        // Đổi tên.
+        let r = rename(&src.join("a.txt"), "c.txt").unwrap();
+        assert!(r.exists());
+        assert!(rename(&r, "x/y").is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn trash_roundtrip() {
+        let d = tmp("trash");
+        // SAFETY: test duy nhất đổi biến môi trường này.
+        unsafe { std::env::set_var("XDG_DATA_HOME", d.join("data")) };
+        let f = d.join("doc.txt");
+        fs::write(&f, b"x").unwrap();
+        let t = move_to_trash(&f).unwrap();
+        assert!(!f.exists() && t.trashed.exists() && t.info.exists());
+        assert_eq!(trash_original_path(&d.join("data/Trash/info"), "doc.txt").unwrap(), f);
+        // Trùng tên trong thùng rác.
+        fs::write(&f, b"y").unwrap();
+        let t2 = move_to_trash(&f).unwrap();
+        assert_ne!(t.trashed, t2.trashed);
+        undo_trash(&t2).unwrap();
+        assert_eq!(fs::read(&f).unwrap(), b"y");
+        fs::remove_file(&f).unwrap();
+        restore_from_trash(&t.trashed).unwrap();
+        assert_eq!(fs::read(&f).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn clipboard_parse() {
+        let d = tmp("clip");
+        fs::write(d.join("a b.txt"), b"").unwrap();
+        let text = format!("file://{}/a%20b.txt\n/nonexistent/zzz\n", d.display());
+        assert_eq!(parse_clipboard_paths(&text), vec![d.join("a b.txt")]);
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod copy_bench {
+    //! So sánh bộ máy cũ và mới.
+    //! cargo test --release copy_bench -- --ignored --nocapture --test-threads=1
+    use super::*;
+    use std::time::Instant;
+
+    mod legacy {
+        use super::super::*;
+        use std::io::Read;
+        pub fn measure(p: &Path, prog: &Progress) {
+            let Ok(md) = fs::symlink_metadata(p) else { return };
+            if md.is_dir() {
+                if let Ok(rd) = fs::read_dir(p) {
+                    for e in rd.flatten() {
+                        measure(&e.path(), prog);
+                    }
+                }
+            } else {
+                prog.total_bytes.fetch_add(md.len(), Ordering::Relaxed);
+                prog.total_files.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        pub fn copy_file(from: &Path, to: &Path, cancel: &AtomicBool, prog: &Progress) -> Result<(), String> {
+            let md = fs::metadata(from).map_err(|e| e.to_string())?;
+            let len = md.len();
+            if len < 16 * 1024 * 1024 {
+                // fs::copy dùng copy_file_range (nhanh, có thể reflink).
+                fs::copy(from, to).map_err(|e| format!("{}: {e}", from.display()))?;
+                prog.done_bytes.fetch_add(len, Ordering::Relaxed);
+            } else {
+                let mut src = fs::File::open(from).map_err(|e| e.to_string())?;
+                let mut dst = fs::File::create(to).map_err(|e| e.to_string())?;
+                let mut buf = vec![0u8; 4 * 1024 * 1024];
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        drop(dst);
+                        let _ = fs::remove_file(to);
+                        return Err("Đã huỷ".into());
+                    }
+                    let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                    prog.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                let _ = dst.set_permissions(md.permissions());
+            }
+            prog.done_files.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        pub fn copy_recursive_old(from: &Path, to: &Path, cancel: &AtomicBool, prog: &Progress) -> Result<(), String> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Đã huỷ".into());
+            }
+            if to.starts_with(from) && to != from {
+                return Err("Không thể sao chép thư mục vào chính nó".into());
+            }
+            *prog.current.lock().unwrap() = from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let md = fs::symlink_metadata(from).map_err(|e| e.to_string())?;
+            if md.file_type().is_symlink() {
+                let target = fs::read_link(from).map_err(|e| e.to_string())?;
+                std::os::unix::fs::symlink(target, to).map_err(|e| e.to_string())?;
+                prog.done_files.fetch_add(1, Ordering::Relaxed);
+            } else if md.is_dir() {
+                fs::create_dir_all(to).map_err(|e| e.to_string())?;
+                let _ = fs::set_permissions(to, md.permissions());
+                for e in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
+                    copy_recursive_old(&e.path(), &to.join(e.file_name()), cancel, prog)?;
+                }
+            } else {
+                copy_file(from, to, cancel, prog)?;
+            }
+            Ok(())
+        }
+
+
+    }
+
+    fn make_dataset(root: &Path) {
+        if root.join(".ready").exists() {
+            return;
+        }
+        let _ = fs::remove_dir_all(root);
+        fs::create_dir_all(root.join("small")).unwrap();
+        fs::create_dir_all(root.join("medium")).unwrap();
+        let blob: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+        for i in 0..20_000 {
+            fs::write(root.join(format!("small/f{i}.txt")), &blob).unwrap();
+        }
+        let mb: Vec<u8> = (0..1024 * 1024u32).map(|i| (i * 7 % 253) as u8).collect();
+        for i in 0..200 {
+            fs::write(root.join(format!("medium/m{i}.bin")), &mb).unwrap();
+        }
+        let mut f = fs::File::create(root.join("big.bin")).unwrap();
+        for _ in 0..1024 {
+            f.write_all(&mb).unwrap();
+        }
+        fs::write(root.join(".ready"), b"").unwrap();
+    }
+
+    fn run(label: &str, src: &Path, dst: &Path, f: &dyn Fn(&Path, &Path)) -> f64 {
+        let _ = remove_recursive(dst);
+        unsafe { libc::sync() };
+        let t = Instant::now();
+        f(src, dst);
+        let secs = t.elapsed().as_secs_f64();
+        println!("  {label:<34} {:>8.3} s", secs);
+        let _ = remove_recursive(dst);
+        unsafe { libc::sync() };
+        secs
+    }
+
+    #[test]
+    #[ignore]
+    fn copy_bench() {
+        let base = std::env::var("COPY_BENCH_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/copybench"));
+        let data = base.join("data");
+        make_dataset(&data);
+        let cases = [("20.000 file × 4 KiB", data.join("small")), ("200 file × 1 MiB", data.join("medium")), ("1 file × 1 GiB", data.join("big.bin"))];
+        for (name, src) in cases {
+            println!("{name}:");
+            let dst = base.join("out");
+            let old = run("cũ (tuần tự, read/write ≥16MiB)", &src, &dst, &|s, d| {
+                let c = AtomicBool::new(false);
+                let p = Progress::default();
+                legacy::measure(s, &p);
+                legacy::copy_recursive_old(s, d, &c, &p).unwrap();
+            });
+            let new = run("mới (copier)", &src, &dst, &|s, d| {
+                copy_recursive(s, d, &AtomicBool::new(false), &Progress::default()).unwrap();
+            });
+            let cp = run("cp -r (GNU coreutils)", &src, &dst, &|s, d| {
+                assert!(std::process::Command::new("cp").arg("-r").arg(s).arg(d).status().unwrap().success());
+            });
+            println!("  → nhanh hơn cũ {:.1}×, so với cp {:.2}×", old / new, cp / new);
+        }
+    }
+}

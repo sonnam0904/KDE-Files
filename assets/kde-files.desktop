@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=KDE Files
+GenericName=File Manager
+GenericName[vi]=Trình quản lý file
+Comment=Fast Dolphin-style file manager written in Rust + GPUI
+Comment[vi]=Trình quản lý file phong cách Dolphin, viết bằng Rust + GPUI
+Exec=kde-files %U
+Icon=kde-files
+Terminal=false
+StartupWMClass=kde-files
+MimeType=inode/directory;
+Categories=System;FileTools;FileManager;Utility;Core;
+Keywords=folder;manager;explore;disk;filesystem;dolphin;

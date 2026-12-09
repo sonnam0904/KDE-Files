@@ -1,0 +1,42 @@
+[package]
+name = "kde-files"
+version = "0.1.0"
+edition = "2024"
+description = "Trình quản lý file phong cách KDE Dolphin, viết bằng Rust + GPUI"
+
+[[bin]]
+name = "kde-files"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.2.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+notify = "8"
+libc = "0.2"
+chrono = "0.4"
+rayon = "1"
+futures = "0.3"
+smallvec = "1"
+unicode-segmentation = "1"
+x11rb = { version = "0.13", default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+flate2 = "1.1.11"
+tar = "0.4.46"
+
+# xattr 0.2.3 (kéo vào bởi gpui → zed-async-tar) build lỗi trên Linux vì
+# dùng libc::ENOATTR (không tồn tại trên Linux). Vá tại chỗ.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = true

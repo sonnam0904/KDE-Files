@@ -1,0 +1,23 @@
+# Build Rust
+/target/
+
+# Cấu hình riêng từng máy: symlink libxkbcommon-x11 và đường dẫn tuyệt đối tới nó
+/.devlibs/
+/.cargo/config.toml
+
+/.codegraph/
+
+# Binary build từ bench/xclose.c
+/bench/xclose
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / hệ điều hành
+.idea/
+.vscode/
+.zed/
+*.swp
+*~
+.DS_Store
