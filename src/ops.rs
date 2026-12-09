@@ -83,7 +83,7 @@ pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
 pub fn create_link(target: &Path, dir: &Path) -> Result<PathBuf, String> {
     let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let p = unique_name(dir, &name);
-    std::os::unix::fs::symlink(target, &p).map_err(|e| e.to_string())?;
+    crate::sys::symlink(target, &p).map_err(|e| e.to_string())?;
     Ok(p)
 }
 
@@ -95,9 +95,8 @@ fn trash_dirs() -> (PathBuf, PathBuf) {
 }
 
 fn url_encode_path(p: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
     let mut out = String::new();
-    for &b in p.as_os_str().as_bytes() {
+    for &b in &crate::sys::path_bytes(p) {
         if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
             out.push(b as char);
         } else {
@@ -161,7 +160,7 @@ pub fn move_to_trash(path: &Path) -> Result<Trashed, String> {
         }
     };
     if let Err(e) = fs::rename(&abs, &target) {
-        if e.raw_os_error() == Some(libc::EXDEV) {
+        if crate::sys::is_cross_device(&e) {
             // Khác phân vùng: sao chép rồi xoá.
             let cancel = AtomicBool::new(false);
             let prog = Progress::default();
@@ -263,7 +262,7 @@ fn move_path(from: &Path, to: &Path) -> Result<(), String> {
 fn move_path_with(from: &Path, to: &Path, cancel: &AtomicBool, prog: &Progress) -> Result<(), String> {
     match fs::rename(from, to) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+        Err(e) if crate::sys::is_cross_device(&e) => {
             copy_recursive(from, to, cancel, prog)?;
             remove_recursive(from).map_err(|e| e.to_string())
         }
@@ -347,7 +346,7 @@ pub fn transfer(
                 }
             }
             TransferKind::Link => {
-                std::os::unix::fs::symlink(src, &dest).map_err(|e| e.to_string())
+                crate::sys::symlink(src, &dest).map_err(|e| e.to_string())
             }
         };
         match r {
@@ -429,9 +428,7 @@ fn spawn_detached(mut cmd: Command) -> Result<(), String> {
 }
 
 pub fn open_default(path: &Path) -> Result<(), String> {
-    let mut c = Command::new("xdg-open");
-    c.arg(path);
-    spawn_detached(c)
+    spawn_detached(crate::sys::open_command(path))
 }
 
 fn which(bin: &str) -> bool {
@@ -685,7 +682,7 @@ pub fn parse_clipboard_paths(text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -779,7 +776,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod copy_bench {
     //! So sánh bộ máy cũ và mới.
     //! cargo test --release copy_bench -- --ignored --nocapture --test-threads=1

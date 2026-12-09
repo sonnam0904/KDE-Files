@@ -279,7 +279,7 @@ pub fn read_files() -> Option<(Vec<PathBuf>, bool)> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

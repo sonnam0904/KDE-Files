@@ -12,6 +12,8 @@
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-3d3d44?labelColor=232326&logo=rust&logoColor=white">
   <img alt="GPUI" src="https://img.shields.io/badge/GPUI-0.2.2-3d3d44?labelColor=232326">
   <img alt="Linux" src="https://img.shields.io/badge/Linux-X11_%7C_Wayland-3d3d44?labelColor=232326&logo=linux&logoColor=white">
+  <img alt="Windows" src="https://img.shields.io/badge/Windows-x64-3d3d44?labelColor=232326&logo=windows11&logoColor=white">
+  <img alt="macOS" src="https://img.shields.io/badge/macOS-Intel_%7C_Apple_Silicon-3d3d44?labelColor=232326&logo=apple&logoColor=white">
 </p>
 
 <p align="center">
@@ -43,14 +45,25 @@
 
 ## Cài đặt
 
+Tải bản mới nhất ở [Releases](https://github.com/sonnam0904/KDE-Files/releases/latest):
+
+| Hệ điều hành | Gói |
+|---|---|
+| Ubuntu / Debian | `kde-files_<phiên bản>_amd64.deb` → `sudo apt install ./kde-files_*.deb` |
+| Fedora / openSUSE | `kde-files-<phiên bản>-1.x86_64.rpm` → `sudo dnf install ./kde-files-*.rpm` |
+| Windows | `kde-files-<phiên bản>-windows-x86_64.zip` (giải nén, chạy `kde-files.exe`) |
+| macOS (Intel + Apple Silicon) | `kde-files-<phiên bản>-macos-universal.dmg` |
+
+KDE Files được thiết kế cho Linux. Bản Windows/macOS chạy được nhưng thiếu một số tính năng (thẻ trên Windows, danh sách ổ đĩa, clipboard file) và cần icon theme Breeze để hiển thị icon.
+
+Build từ mã nguồn:
+
 ```bash
 cargo build --release
 install -Dm755 target/release/kde-files ~/.local/bin/kde-files
 cp -r assets/icons/hicolor ~/.local/share/icons/
 install -Dm644 assets/kde-files.desktop ~/.local/share/applications/kde-files.desktop
 ```
-
-Chạy `kde-files` hoặc `kde-files <thư mục>`. Cần icon theme Breeze và `shared-mime-info` (có sẵn trên hầu hết distro).
 
 ## Phím tắt
 

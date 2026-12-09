@@ -11,7 +11,6 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,7 +128,7 @@ fn plan(path: &Path, name: String, out: &mut Vec<Planned>, prog: &Progress) -> i
         Kind::File
     };
     let is_dir = matches!(kind, Kind::Dir);
-    out.push(Planned { disk: path.to_path_buf(), name: name.clone(), kind, size: md.len(), mode: md.mode(), mtime: md.mtime() });
+    out.push(Planned { disk: path.to_path_buf(), name: name.clone(), kind, size: md.len(), mode: crate::sys::mode(&md), mtime: crate::sys::mtime(&md) });
     if is_dir {
         let mut children: Vec<_> = fs::read_dir(path)?.flatten().collect();
         children.sort_by_key(|e| e.file_name());
@@ -326,7 +325,7 @@ fn extract_zip(archive: &Path, dest: &Path, cancel: &AtomicBool, prog: &Progress
             if let Some(p) = out.parent() {
                 fs::create_dir_all(p).map_err(|e| e.to_string())?;
             }
-            let _ = std::os::unix::fs::symlink(target, &out);
+            let _ = crate::sys::symlink(Path::new(&target), &out);
         } else {
             if let Some(p) = out.parent() {
                 fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -335,13 +334,13 @@ fn extract_zip(archive: &Path, dest: &Path, cancel: &AtomicBool, prog: &Progress
             copy_with_progress(&mut f, &mut w, cancel, prog)?;
             drop(w);
             if let Some(m) = f.unix_mode() {
-                let _ = fs::set_permissions(&out, fs::Permissions::from_mode(m & 0o7777));
+                let _ = crate::sys::set_mode(&out, m);
             }
         }
         prog.done_files.fetch_add(1, Ordering::Relaxed);
     }
     for (d, m) in dirs.into_iter().rev() {
-        let _ = fs::set_permissions(&d, fs::Permissions::from_mode((m & 0o7777) | 0o700));
+        let _ = crate::sys::set_mode(&d, m | 0o700);
     }
     Ok(())
 }
@@ -419,9 +418,10 @@ pub fn extract(archive: &Path, mime: &str, smart: bool, cancel: &AtomicBool, pro
     Ok(result)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn tree(root: &Path) {
         fs::create_dir_all(root.join("sub/deep")).unwrap();

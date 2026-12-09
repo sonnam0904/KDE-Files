@@ -1,0 +1,233 @@
+# Phát hành tự động theo Conventional Commits (semantic-release).
+#
+# Mỗi lần push lên main:
+#   1. version : semantic-release (dry-run) tính phiên bản kế tiếp từ các commit
+#                (fix: → patch, feat: → minor, feat!/BREAKING CHANGE → major).
+#                Không có commit nào cần phát hành → dừng, không build.
+#   2. build   : build song song .deb + .rpm (Linux), .zip chứa .exe (Windows),
+#                .dmg + .zip universal x86_64/arm64 (macOS).
+#   3. release : tạo tag vX.Y.Z, GitHub Release kèm các gói, cập nhật CHANGELOG.md
+#                và version trong Cargo.toml (commit "chore(release): … [skip ci]").
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+  SEMREL_PKGS: >-
+    -p semantic-release@24
+    -p @semantic-release/changelog@6
+    -p @semantic-release/exec@6
+    -p @semantic-release/git@10
+    -p conventional-changelog-conventionalcommits@8
+
+jobs:
+  version:
+    name: Tính phiên bản
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: next
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npx --yes $SEMREL_PKGS semantic-release --dry-run
+          if [ -f .next-version ]; then
+            echo "version=$(cat .next-version)" >> "$GITHUB_OUTPUT"
+            echo "Phiên bản kế tiếp: $(cat .next-version)"
+          else
+            echo "Không có commit cần phát hành (chỉ feat/fix/perf/BREAKING CHANGE mới tạo bản mới)."
+          fi
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: version
+    if: needs.version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (.deb, .rpm)
+            os: ubuntu-22.04
+            kind: linux
+          - name: Windows (.zip)
+            os: windows-latest
+            kind: windows
+          - name: macOS universal (.dmg, .zip)
+            os: macos-14
+            kind: macos
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Đặt phiên bản ${{ env.VERSION }}
+        run: scripts/set-version.sh "$VERSION"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.kind == 'macos' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.kind }}
+
+      # ───────────── Linux ─────────────
+      - name: Cài thư viện hệ thống
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+            libxcb1-dev libfontconfig-dev libfreetype6-dev libvulkan-dev libssl-dev libzstd-dev
+
+      - uses: taiki-e/install-action@v2
+        if: matrix.kind == 'linux'
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
+      - name: Build + đóng gói .deb/.rpm
+        if: matrix.kind == 'linux'
+        run: |
+          cargo build --release --locked
+          mkdir -p dist
+          cargo deb --no-build --no-strip -o "dist/kde-files_${VERSION}_amd64.deb"
+          cargo generate-rpm -o "dist/kde-files-${VERSION}-1.x86_64.rpm"
+          ls -la dist
+
+      # ───────────── Windows ─────────────
+      - name: Tìm trình biên dịch shader fxc.exe
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter fxc.exe |
+                 Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName | Select-Object -Last 1
+          if (-not $fxc) { throw "Không tìm thấy fxc.exe" }
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "fxc: $($fxc.FullName)"
+
+      - name: Build + đóng gói .zip
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          $dir = "kde-files-$env:VERSION-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "pkg\$dir", dist | Out-Null
+          Copy-Item target\release\kde-files.exe, README.md "pkg\$dir\"
+          Compress-Archive -Path "pkg\$dir" -DestinationPath "dist\$dir.zip"
+          Get-ChildItem dist
+
+      # ───────────── macOS ─────────────
+      - name: Build universal (x86_64 + arm64)
+        if: matrix.kind == 'macos'
+        run: |
+          # gpui biên dịch shader Metal lúc build; Xcode mới tách Metal toolchain ra tải riêng.
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create -output target/universal/kde-files \
+            target/aarch64-apple-darwin/release/kde-files target/x86_64-apple-darwin/release/kde-files
+          lipo -info target/universal/kde-files
+
+      - name: Đóng gói KDE Files.app → .dmg + .zip
+        if: matrix.kind == 'macos'
+        run: |
+          APP="pkg/KDE Files.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
+          cp target/universal/kde-files "$APP/Contents/MacOS/kde-files"
+
+          # Icon .icns từ các PNG có sẵn.
+          ICONSET=pkg/kde-files.iconset; mkdir -p "$ICONSET"
+          H=assets/icons/hicolor
+          cp $H/16x16/apps/kde-files.png   "$ICONSET/icon_16x16.png"
+          cp $H/32x32/apps/kde-files.png   "$ICONSET/icon_16x16@2x.png"
+          cp $H/32x32/apps/kde-files.png   "$ICONSET/icon_32x32.png"
+          cp $H/64x64/apps/kde-files.png   "$ICONSET/icon_32x32@2x.png"
+          cp $H/128x128/apps/kde-files.png "$ICONSET/icon_128x128.png"
+          cp $H/256x256/apps/kde-files.png "$ICONSET/icon_128x128@2x.png"
+          cp $H/256x256/apps/kde-files.png "$ICONSET/icon_256x256.png"
+          cp $H/512x512/apps/kde-files.png "$ICONSET/icon_256x256@2x.png"
+          cp $H/512x512/apps/kde-files.png "$ICONSET/icon_512x512.png"
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/kde-files.icns"
+
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>KDE Files</string>
+            <key>CFBundleDisplayName</key><string>KDE Files</string>
+            <key>CFBundleIdentifier</key><string>io.github.sonnam0904.kde-files</string>
+            <key>CFBundleExecutable</key><string>kde-files</string>
+            <key>CFBundleIconFile</key><string>kde-files</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$APP/Contents/Info.plist"
+
+          # Ký ad-hoc (bắt buộc để chạy trên Apple Silicon; chưa notarize).
+          codesign --force --deep --sign - "$APP"
+
+          ditto -c -k --keepParent "$APP" "dist/kde-files-${VERSION}-macos-universal.zip"
+          ln -s /Applications pkg/Applications
+          rm -rf "$ICONSET"
+          hdiutil create -volname "KDE Files" -srcfolder pkg -ov -format UDZO \
+            "dist/kde-files-${VERSION}-macos-universal.dmg"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.kind }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Phát hành v${{ needs.version.outputs.version }}
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: semantic-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx --yes $SEMREL_PKGS semantic-release

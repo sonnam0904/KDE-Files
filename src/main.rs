@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+// Windows: không mở cửa sổ console kèm theo ứng dụng GUI.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! KDE Files — trình quản lý file phong cách KDE Dolphin, viết bằng Rust + GPUI.
 //!
 //! Kiến trúc:
@@ -10,6 +12,10 @@
 //! - `thumbs`  : ảnh thu nhỏ giải mã nền, có giới hạn bộ nhớ
 
 mod archive;
+#[cfg(target_os = "linux")]
+mod clipboard;
+#[cfg(not(target_os = "linux"))]
+#[path = "clipboard_stub.rs"]
 mod clipboard;
 mod copier;
 mod fsmodel;
@@ -21,6 +27,7 @@ mod pane;
 mod places;
 mod settings;
 mod share;
+mod sys;
 mod tags;
 mod text_input;
 mod theme;

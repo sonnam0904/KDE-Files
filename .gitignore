@@ -21,3 +21,9 @@ __pycache__/
 *.swp
 *~
 .DS_Store
+
+# Sản phẩm phát hành (CI)
+/dist/
+/pkg/
+.next-version
+node_modules/

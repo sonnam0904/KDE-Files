@@ -3,7 +3,6 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -162,7 +161,7 @@ pub fn make_entry(path: PathBuf, name: String, res: &mut IconResolver, dates: &D
     let is_symlink = lmd.file_type().is_symlink();
     let md = if is_symlink { std::fs::metadata(&path).unwrap_or(lmd) } else { lmd };
     let is_dir = md.is_dir();
-    let mode = md.permissions().mode();
+    let mode = crate::sys::mode(&md);
     let size = if is_dir { 0 } else { md.len() };
     let mtime = mtime_of(&md);
     let db = mime::db();
@@ -386,25 +385,7 @@ pub fn permissions_string(mode: u32, is_dir: bool, is_link: bool) -> String {
     s
 }
 
-pub fn user_name(uid: u32) -> String {
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() {
-            return uid.to_string();
-        }
-        std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
-    }
-}
-
-pub fn group_name(gid: u32) -> String {
-    unsafe {
-        let gr = libc::getgrgid(gid);
-        if gr.is_null() {
-            return gid.to_string();
-        }
-        std::ffi::CStr::from_ptr((*gr).gr_name).to_string_lossy().into_owned()
-    }
-}
+pub use crate::sys::{group_name, user_name};
 
 /// Thông tin chi tiết cho hộp thoại Thuộc tính / panel Thông tin.
 pub struct Details {
@@ -421,10 +402,10 @@ pub fn details(path: &Path) -> Option<Details> {
     let link_target = if lmd.file_type().is_symlink() { std::fs::read_link(path).ok() } else { None };
     let md = std::fs::metadata(path).unwrap_or(lmd);
     Some(Details {
-        owner: user_name(md.uid()),
-        group: group_name(md.gid()),
-        perms: permissions_string(md.mode(), md.is_dir(), link_target.is_some()),
-        accessed: md.atime(),
+        owner: user_name(crate::sys::uid(&md)),
+        group: group_name(crate::sys::gid(&md)),
+        perms: permissions_string(crate::sys::mode(&md), md.is_dir(), link_target.is_some()),
+        accessed: crate::sys::atime(&md),
         created: md
             .created()
             .ok()

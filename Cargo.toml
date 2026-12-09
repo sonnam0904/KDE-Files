@@ -3,6 +3,11 @@ name = "kde-files"
 version = "0.1.0"
 edition = "2024"
 description = "Trình quản lý file phong cách KDE Dolphin, viết bằng Rust + GPUI"
+authors = ["sonnam0904"]
+homepage = "https://github.com/sonnam0904/KDE-Files"
+repository = "https://github.com/sonnam0904/KDE-Files"
+readme = "README.md"
+build = "build.rs"
 
 [[bin]]
 name = "kde-files"
@@ -12,16 +17,23 @@ path = "src/main.rs"
 gpui = "0.2.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 notify = "8"
-libc = "0.2"
 chrono = "0.4"
 rayon = "1"
 futures = "0.3"
 smallvec = "1"
 unicode-segmentation = "1"
-x11rb = { version = "0.13", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 flate2 = "1.1.11"
 tar = "0.4.46"
+
+[build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false }
 
 # xattr 0.2.3 (kéo vào bởi gpui → zed-async-tar) build lỗi trên Linux vì
 # dùng libc::ENOATTR (không tồn tại trên Linux). Vá tại chỗ.
@@ -40,3 +52,51 @@ lto = "thin"
 codegen-units = 1
 debug = false
 strip = true
+
+# ───────────── Đóng gói (cargo-deb, cargo-generate-rpm) ─────────────
+
+[package.metadata.deb]
+name = "kde-files"
+maintainer = "sonnam0904 <sonnam0904@users.noreply.github.com>"
+section = "utils"
+priority = "optional"
+depends = "$auto, shared-mime-info"
+recommends = "breeze-icon-theme, fonts-noto-core, git, xdg-utils"
+suggests = "p7zip-full, xz-utils, zstd"
+extended-description = "Trình quản lý file phong cách KDE Dolphin, viết bằng Rust + GPUI: nhanh, đa luồng, hỗ trợ Git, nén/giải nén, gán thẻ và chia sẻ."
+assets = [
+    ["target/release/kde-files", "usr/bin/", "755"],
+    ["assets/kde-files.desktop", "usr/share/applications/", "644"],
+    ["assets/icons/hicolor/16x16/apps/kde-files.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["assets/icons/hicolor/22x22/apps/kde-files.png", "usr/share/icons/hicolor/22x22/apps/", "644"],
+    ["assets/icons/hicolor/32x32/apps/kde-files.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["assets/icons/hicolor/48x48/apps/kde-files.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["assets/icons/hicolor/64x64/apps/kde-files.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["assets/icons/hicolor/128x128/apps/kde-files.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["assets/icons/hicolor/256x256/apps/kde-files.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["assets/icons/hicolor/512x512/apps/kde-files.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["assets/icons/hicolor/scalable/apps/kde-files.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["README.md", "usr/share/doc/kde-files/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "kde-files"
+license = "LicenseRef-NotSpecified"
+summary = "Trình quản lý file phong cách KDE Dolphin, viết bằng Rust + GPUI"
+assets = [
+    { source = "target/release/kde-files", dest = "/usr/bin/kde-files", mode = "755" },
+    { source = "assets/kde-files.desktop", dest = "/usr/share/applications/kde-files.desktop", mode = "644" },
+    { source = "assets/icons/hicolor/16x16/apps/kde-files.png", dest = "/usr/share/icons/hicolor/16x16/apps/kde-files.png", mode = "644" },
+    { source = "assets/icons/hicolor/22x22/apps/kde-files.png", dest = "/usr/share/icons/hicolor/22x22/apps/kde-files.png", mode = "644" },
+    { source = "assets/icons/hicolor/32x32/apps/kde-files.png", dest = "/usr/share/icons/hicolor/32x32/apps/kde-files.png", mode = "644" },
+    { source = "assets/icons/hicolor/48x48/apps/kde-files.png", dest = "/usr/share/icons/hicolor/48x48/apps/kde-files.png", mode = "644" },
+    { source = "assets/icons/hicolor/64x64/apps/kde-files.png", dest = "/usr/share/icons/hicolor/64x64/apps/kde-files.png", mode = "644" },
+    { source = "assets/icons/hicolor/128x128/apps/kde-files.png", dest = "/usr/share/icons/hicolor/128x128/apps/kde-files.png", mode = "644" },
+    { source = "assets/icons/hicolor/256x256/apps/kde-files.png", dest = "/usr/share/icons/hicolor/256x256/apps/kde-files.png", mode = "644" },
+    { source = "assets/icons/hicolor/512x512/apps/kde-files.png", dest = "/usr/share/icons/hicolor/512x512/apps/kde-files.png", mode = "644" },
+    { source = "assets/icons/hicolor/scalable/apps/kde-files.svg", dest = "/usr/share/icons/hicolor/scalable/apps/kde-files.svg", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/kde-files/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+shared-mime-info = "*"

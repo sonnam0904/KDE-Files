@@ -1,12 +1,11 @@
 //! Panel "Địa điểm": thư mục người dùng (XDG), Thùng rác, và các ổ đĩa đã mount.
 
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    crate::sys::fallback_home()
 }
 
 pub fn trash_files_dir() -> PathBuf {
@@ -163,7 +162,7 @@ pub fn standard_places() -> Vec<Place> {
     v.push(Place {
         label: "Mạng".into(),
         path: PathBuf::from("/run/user")
-            .join(unsafe { libc::getuid() }.to_string())
+            .join(crate::sys::current_uid().to_string())
             .join("gvfs"),
         icon: "network-workgroup",
         section: PlaceSection::Remote,
@@ -255,13 +254,5 @@ pub fn mounted_devices() -> Vec<Place> {
 
 /// (tổng dung lượng, dung lượng trống) của filesystem chứa `path`.
 pub fn fs_stats(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    let r = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
-    if r != 0 {
-        return None;
-    }
-    let bs = st.f_frsize as u64;
-    Some((st.f_blocks as u64 * bs, st.f_bavail as u64 * bs))
+    crate::sys::fs_stats(path)
 }

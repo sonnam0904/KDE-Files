@@ -14,7 +14,9 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +30,7 @@ use crate::ops::Progress;
 const CHUNK: usize = 8 * 1024 * 1024;
 const FALLBACK_BUF: usize = 1024 * 1024;
 /// FICLONE = _IOW(0x94, 9, int)
+#[cfg(target_os = "linux")]
 const FICLONE: libc::c_ulong = 0x4004_9409;
 
 pub const CANCELLED: &str = "Đã huỷ";
@@ -46,7 +49,7 @@ fn plan(src: &Path, dst: &Path, items: &mut Vec<Item>, prog: &Progress) -> io::R
         items.push(Item::Symlink { target: fs::read_link(src)?, dst: dst.to_path_buf() });
         prog.total_files.fetch_add(1, Ordering::Relaxed);
     } else if ft.is_dir() {
-        items.push(Item::Dir { dst: dst.to_path_buf(), mode: md.mode(), atime: md.atime(), mtime: md.mtime() });
+        items.push(Item::Dir { dst: dst.to_path_buf(), mode: crate::sys::mode(&md), atime: crate::sys::atime(&md), mtime: crate::sys::mtime(&md) });
         for e in fs::read_dir(src)? {
             let e = e?;
             plan(&e.path(), &dst.join(e.file_name()), items, prog)?;
@@ -58,9 +61,9 @@ fn plan(src: &Path, dst: &Path, items: &mut Vec<Item>, prog: &Progress) -> io::R
             src: src.to_path_buf(),
             dst: dst.to_path_buf(),
             size: md.len(),
-            mode: md.mode(),
-            atime: md.atime(),
-            mtime: md.mtime(),
+            mode: crate::sys::mode(&md),
+            atime: crate::sys::atime(&md),
+            mtime: crate::sys::mtime(&md),
         });
     }
     Ok(())
@@ -89,6 +92,12 @@ fn set_caps(key: (u64, u64), f: impl FnOnce(&mut Caps)) {
 }
 
 /// Ổ quay (HDD)? Đọc /sys/dev/block/MAJ:MIN/queue/rotational (phân vùng thì xem thiết bị cha).
+#[cfg(not(target_os = "linux"))]
+fn is_rotational(_dev: u64) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
 fn is_rotational(dev: u64) -> bool {
     let (maj, min) = (libc::major(dev), libc::minor(dev));
     let base = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
@@ -121,6 +130,38 @@ const LARGE_FILE: u64 = 8 * 1024 * 1024;
 
 // ───────────────────────── Sao chép một file ─────────────────────────
 
+/// Bản dùng chung cho macOS/Windows: đọc/ghi theo khối (có tiến độ + huỷ), giữ quyền và thời gian.
+#[cfg(not(target_os = "linux"))]
+fn copy_file_fast(
+    src: &Path,
+    dst: &Path,
+    _size: u64,
+    mode: u32,
+    times: (i64, i64),
+    cancel: &AtomicBool,
+    prog: &Progress,
+) -> io::Result<()> {
+    let mut s = File::open(src)?;
+    let mut d = File::create(dst)?;
+    let mut buf = vec![0u8; FALLBACK_BUF];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other(CANCELLED));
+        }
+        let n = s.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        d.write_all(&buf[..n])?;
+        prog.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    drop(d);
+    crate::sys::set_times(dst, times.0, times.1);
+    let _ = crate::sys::set_mode(dst, mode);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn copy_file_fast(
     src: &Path,
     dst: &Path,
@@ -228,6 +269,7 @@ fn copy_file_fast(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 /// Sao chép các xattr trong namespace `user.` (vd. user.xdg.tags). Một syscall nếu file không có xattr.
 fn copy_user_xattrs(sfd: i32, dfd: i32) {
     let mut names = [0u8; 4096];
@@ -245,6 +287,7 @@ fn copy_user_xattrs(sfd: i32, dfd: i32) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn set_times_fd(fd: i32, (atime, mtime): (i64, i64)) {
     let ts = [
         libc::timespec { tv_sec: atime as libc::time_t, tv_nsec: 0 },
@@ -256,9 +299,12 @@ fn set_times_fd(fd: i32, (atime, mtime): (i64, i64)) {
 }
 
 fn set_times_path(p: &Path, times: (i64, i64)) {
+    #[cfg(target_os = "linux")]
     if let Ok(f) = File::open(p) {
         set_times_fd(f.as_raw_fd(), times);
     }
+    #[cfg(not(target_os = "linux"))]
+    crate::sys::set_times(p, times.0, times.1);
 }
 
 // ───────────────────────── Thực thi ─────────────────────────
@@ -293,9 +339,9 @@ pub fn copy_tree(src: &Path, dst: &Path, cancel: &AtomicBool, prog: &Progress) -
     // 2) File: song song (file lớn tuần tự trên HDD).
     let files: Vec<&Item> = items.iter().filter(|i| matches!(i, Item::File { .. })).collect();
     let (threads, large_parallel) = {
-        let src_dev = fs::metadata(src).map(|m| m.dev()).unwrap_or(0);
+        let src_dev = fs::metadata(src).map(|m| crate::sys::dev(&m)).unwrap_or(0);
         let dst_parent = dst.parent().unwrap_or(dst);
-        let dst_dev = fs::metadata(dst_parent).map(|m| m.dev()).unwrap_or(0);
+        let dst_dev = fs::metadata(dst_parent).map(|m| crate::sys::dev(&m)).unwrap_or(0);
         parallelism(src_dev, dst_dev)
     };
     let copy_one = |it: &&Item| {
@@ -333,7 +379,7 @@ pub fn copy_tree(src: &Path, dst: &Path, cancel: &AtomicBool, prog: &Progress) -
     // 3) Symlink.
     for it in &items {
         if let Item::Symlink { target, dst } = it {
-            match std::os::unix::fs::symlink(target, dst) {
+            match crate::sys::symlink(target, dst) {
                 Ok(()) => {
                     prog.done_files.fetch_add(1, Ordering::Relaxed);
                 }
@@ -344,7 +390,7 @@ pub fn copy_tree(src: &Path, dst: &Path, cancel: &AtomicBool, prog: &Progress) -
 
     // 4) Quyền + thời gian thư mục: làm sau cùng, từ con lên cha (ghi file vào làm đổi mtime).
     for (d, mode, times) in dirs.iter().rev() {
-        let _ = fs::set_permissions(d, fs::Permissions::from_mode(mode & 0o7777));
+        let _ = crate::sys::set_mode(d, *mode);
         set_times_path(d, *times);
     }
 
@@ -355,7 +401,7 @@ pub fn copy_tree(src: &Path, dst: &Path, cancel: &AtomicBool, prog: &Progress) -
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod experiment {
     //! cargo test --release big_file_variants -- --ignored --nocapture
     use super::*;
@@ -482,7 +528,7 @@ mod experiment {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

@@ -8,26 +8,17 @@
 //! (kể cả thẻ do Dolphin gán) và luôn được kiểm chứng lại với xattr thật khi hiển thị.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const XATTR: &str = "user.xdg.tags";
 
-fn cpath(p: &Path) -> Option<CString> {
-    CString::new(p.as_os_str().as_bytes()).ok()
-}
-
 /// Đọc thẻ của một file (không theo symlink). Rỗng nếu không có / FS không hỗ trợ xattr.
 pub fn read(path: &Path) -> Vec<String> {
-    let (Some(p), Ok(name)) = (cpath(path), CString::new(XATTR)) else { return Vec::new() };
-    let mut buf = [0u8; 1024];
-    let n = unsafe { libc::lgetxattr(p.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-    if n <= 0 {
-        return Vec::new();
+    match xattr_impl::get(path) {
+        Some(v) => parse(&String::from_utf8_lossy(&v)),
+        None => Vec::new(),
     }
-    parse(&String::from_utf8_lossy(&buf[..n as usize]))
 }
 
 fn parse(s: &str) -> Vec<String> {
@@ -39,24 +30,84 @@ fn parse(s: &str) -> Vec<String> {
 
 /// Ghi thẻ (danh sách rỗng → xoá xattr).
 pub fn write(path: &Path, tags: &[String]) -> Result<(), String> {
-    let p = cpath(path).ok_or("Đường dẫn không hợp lệ")?;
-    let name = CString::new(XATTR).unwrap();
-    let r = if tags.is_empty() {
-        let r = unsafe { libc::lremovexattr(p.as_ptr(), name.as_ptr()) };
-        if r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) { 0 } else { r }
-    } else {
-        let value = tags.join(",");
-        unsafe { libc::lsetxattr(p.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) }
-    };
-    if r == 0 {
-        Ok(())
-    } else {
+    xattr_impl::set(path, &tags.join(","))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod xattr_impl {
+    use super::XATTR;
+    use std::ffi::CString;
+    use std::path::Path;
+
+    fn cpath(p: &Path) -> Option<CString> {
+        CString::new(crate::sys::path_bytes(p)).ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn lget(p: &CString, n: &CString, buf: &mut [u8]) -> isize {
+        unsafe { libc::lgetxattr(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe fn lget(p: &CString, n: &CString, buf: &mut [u8]) -> isize {
+        unsafe { libc::getxattr(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, libc::XATTR_NOFOLLOW) }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn lset(p: &CString, n: &CString, v: &[u8]) -> i32 {
+        unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe fn lset(p: &CString, n: &CString, v: &[u8]) -> i32 {
+        unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0, libc::XATTR_NOFOLLOW) }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn lremove(p: &CString, n: &CString) -> i32 {
+        unsafe { libc::lremovexattr(p.as_ptr(), n.as_ptr()) }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe fn lremove(p: &CString, n: &CString) -> i32 {
+        unsafe { libc::removexattr(p.as_ptr(), n.as_ptr(), libc::XATTR_NOFOLLOW) }
+    }
+    #[cfg(target_os = "linux")]
+    const NO_ATTR: i32 = libc::ENODATA;
+    #[cfg(target_os = "macos")]
+    const NO_ATTR: i32 = libc::ENOATTR;
+
+    pub fn get(path: &Path) -> Option<Vec<u8>> {
+        let (p, n) = (cpath(path)?, CString::new(XATTR).ok()?);
+        let mut buf = [0u8; 1024];
+        let len = unsafe { lget(&p, &n, &mut buf) };
+        (len > 0).then(|| buf[..len as usize].to_vec())
+    }
+
+    pub fn set(path: &Path, value: &str) -> Result<(), String> {
+        let p = cpath(path).ok_or("Đường dẫn không hợp lệ")?;
+        let n = CString::new(XATTR).unwrap();
+        let r = if value.is_empty() {
+            let r = unsafe { lremove(&p, &n) };
+            if r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(NO_ATTR) { 0 } else { r }
+        } else {
+            unsafe { lset(&p, &n, value.as_bytes()) }
+        };
+        if r == 0 {
+            return Ok(());
+        }
         let e = std::io::Error::last_os_error();
         Err(match e.raw_os_error() {
             Some(libc::ENOTSUP) => format!("{}: hệ thống file không hỗ trợ thẻ (xattr)", path.display()),
-            Some(libc::EPERM) if is_symlink(path) => format!("{}: không gán thẻ được cho liên kết tượng trưng", path.display()),
+            Some(libc::EPERM) if super::is_symlink(path) => format!("{}: không gán thẻ được cho liên kết tượng trưng", path.display()),
             _ => format!("{}: {e}", path.display()),
         })
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod xattr_impl {
+    use std::path::Path;
+    pub fn get(_: &Path) -> Option<Vec<u8>> {
+        None
+    }
+    pub fn set(path: &Path, _: &str) -> Result<(), String> {
+        Err(format!("{}: hệ điều hành này không hỗ trợ thẻ (xattr)", path.display()))
     }
 }
 
@@ -251,7 +302,7 @@ pub fn path_moved(from: &Path, to: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
