@@ -1,0 +1,4 @@
+# Giữ LF cho mọi file văn bản (kể cả khi checkout trên Windows).
+* text=auto eol=lf
+*.png binary
+*.ico binary

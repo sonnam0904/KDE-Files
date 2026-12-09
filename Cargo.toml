@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 description = "Trình quản lý file phong cách KDE Dolphin, viết bằng Rust + GPUI"
 authors = ["sonnam0904"]
-homepage = "https://github.com/sonnam0904/KDE-Files"
 repository = "https://github.com/sonnam0904/KDE-Files"
 readme = "README.md"
 build = "build.rs"
