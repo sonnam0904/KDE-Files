@@ -1,3 +1,10 @@
+## [1.2.0](https://github.com/sonnam0904/KDE-Files/compare/v1.1.0...v1.2.0) (2026-12-11)
+
+### Features
+
+* Add flat icon set and Inter typography ([1925d4d](https://github.com/sonnam0904/KDE-Files/commit/1925d4df60f394f91041b912a47c61d2269a34cd))
+* Improve archive handling and file search ([faf38e9](https://github.com/sonnam0904/KDE-Files/commit/faf38e96ddcc0a05044a33dca16f4638e60e5109))
+
 ## [1.1.0](https://github.com/sonnam0904/KDE-Files/compare/v1.0.0...v1.1.0) (2026-12-11)
 
 ### Features
