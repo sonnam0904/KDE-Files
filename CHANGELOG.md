@@ -1,3 +1,9 @@
+## [1.1.0](https://github.com/sonnam0904/KDE-Files/compare/v1.0.0...v1.1.0) (2026-12-11)
+
+### Features
+
+* Add default manager and background mode ([66870b6](https://github.com/sonnam0904/KDE-Files/commit/66870b6e78752495e9af59670edb05abf66144bf))
+
 ## 1.0.0 (2026-12-09)
 
 ### Features
