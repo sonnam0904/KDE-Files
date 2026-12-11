@@ -78,6 +78,8 @@ pub struct Settings {
     pub info_width: f32,
     /// Mục người dùng thêm vào Địa điểm.
     pub bookmarks: Vec<(String, PathBuf)>,
+    /// Đóng cửa sổ cuối thì ẩn và giữ process chạy nền để lần mở sau nhanh hơn (Linux X11).
+    pub keep_running: bool,
 }
 
 impl Global for Settings {}
@@ -102,6 +104,7 @@ impl Default for Settings {
             places_width: 190.,
             info_width: 260.,
             bookmarks: Vec::new(),
+            keep_running: false,
         }
     }
 }
@@ -144,6 +147,7 @@ impl Settings {
                 "window_h" => s.window_h = v.parse().unwrap_or(s.window_h),
                 "places_width" => s.places_width = v.parse().unwrap_or(s.places_width),
                 "info_width" => s.info_width = v.parse().unwrap_or(s.info_width),
+                "keep_running" => s.keep_running = b,
                 "bookmark" => {
                     if let Some((label, p)) = v.split_once('\t') {
                         s.bookmarks.push((label.to_string(), PathBuf::from(p)));
@@ -179,6 +183,7 @@ impl Settings {
         kv("window_h", self.window_h.to_string());
         kv("places_width", self.places_width.to_string());
         kv("info_width", self.info_width.to_string());
+        kv("keep_running", self.keep_running.to_string());
         for (label, p) in &self.bookmarks {
             kv("bookmark", format!("{label}\t{}", p.display()));
         }

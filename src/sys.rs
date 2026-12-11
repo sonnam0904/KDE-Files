@@ -222,3 +222,14 @@ pub fn fallback_home() -> std::path::PathBuf {
         .map(Into::into)
         .unwrap_or_else(|| "/".into())
 }
+
+// ───────────────────────── Bộ nhớ ─────────────────────────
+
+/// Trả phần heap đã free về hệ điều hành. glibc giữ lại bộ nhớ của các arena (mỗi luồng rayon
+/// một arena) sau khi danh sách cũ bị bỏ — với thư mục 100k mục là ~20 MB RSS. Chạy trên luồng nền.
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}

@@ -1,8 +1,8 @@
 //! Mô hình dữ liệu file: đọc thư mục (chạy nền), sắp xếp tự nhiên, định dạng hiển thị.
-//! Mọi chuỗi hiển thị (kích thước, ngày) được tính sẵn lúc nạp để render không phải định dạng lại.
+//! Chuỗi hiển thị (kích thước, ngày) chỉ định dạng lúc vẽ, cho các dòng đang hiện: thư mục 100k
+//! file mà định dạng sẵn thì tốn cả CPU lúc nạp lẫn RAM.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -27,13 +27,8 @@ pub struct Entry {
     pub mtime: i64,
     pub mode: u32,
     pub mime: &'static MimeType,
-    pub icon_small: SharedString,
-    pub icon_large: SharedString,
-    pub size_text: SharedString,
-    pub date_text: SharedString,
-    pub child_count: Option<u32>,
-    /// Thẻ (xattr user.xdg.tags, chuẩn Baloo/Dolphin). Vec rỗng không cấp phát.
-    pub tags: Vec<String>,
+    /// Số mục con của thư mục (đếm nền sau khi nạp).
+    pub child_count: ChildCount,
     /// Cột phụ: thư mục cha (kết quả tìm kiếm) hoặc vị trí gốc (thùng rác).
     pub extra: Option<SharedString>,
 }
@@ -46,48 +41,60 @@ impl Entry {
     pub fn type_text(&self) -> &str {
         self.mime.description()
     }
+
+    /// Cột Kích thước: dung lượng file, hoặc "N mục" với thư mục.
+    pub fn size_text(&self) -> SharedString {
+        if !self.is_dir {
+            return format_size(self.size).into();
+        }
+        match self.child_count {
+            ChildCount::Unknown => SharedString::default(),
+            ChildCount::Failed => "—".into(),
+            ChildCount::Count(n) => format_count(n).into(),
+        }
+    }
+
+    /// Cột Sửa đổi.
+    pub fn date_text(&self) -> SharedString {
+        DateFmt::with_cached(|d| d.format(self.mtime)).into()
+    }
+
+    /// Icon theo theme: thư mục đặc biệt (Tải về, Ảnh…) hoặc theo MIME. Tra lúc vẽ, chỉ cho dòng
+    /// đang hiện (cache toàn cục trong `icons`), thay vì lưu 2 chuỗi trong mỗi mục.
+    pub fn icon(&self, theme: &'static str, large: bool) -> SharedString {
+        let size = if large { ICON_LARGE } else { ICON_SMALL };
+        if self.is_dir {
+            icons::for_folder(theme, &self.path, size)
+        } else {
+            icons::for_mime(theme, self.mime, size)
+        }
+    }
+
+    /// Thẻ của mục (đọc xattr khi cần — không đọc lúc nạp thư mục).
+    pub fn tags(&self) -> Vec<String> {
+        crate::tags::read(&self.path)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ChildCount {
+    #[default]
+    Unknown,
+    Failed,
+    Count(u32),
+}
+
+impl ChildCount {
+    pub fn get(self) -> u32 {
+        match self {
+            ChildCount::Count(n) => n,
+            _ => 0,
+        }
+    }
 }
 
 pub const ICON_SMALL: u32 = 32;
 pub const ICON_LARGE: u32 = 96;
-
-/// Bộ đệm icon theo MIME trong một lần nạp (tránh khoá cache toàn cục cho từng file).
-pub struct IconResolver {
-    theme: &'static str,
-    by_mime: HashMap<&'static str, (SharedString, SharedString)>,
-    folder: (SharedString, SharedString),
-    link_folder_cache: HashMap<PathBuf, (SharedString, SharedString)>,
-}
-
-impl IconResolver {
-    pub fn new(theme: &'static str) -> Self {
-        let folder = (
-            icons::lookup_any(theme, &["folder", "inode-directory"], ICON_SMALL).unwrap_or_default(),
-            icons::lookup_any(theme, &["folder", "inode-directory"], ICON_LARGE).unwrap_or_default(),
-        );
-        Self { theme, by_mime: HashMap::new(), folder, link_folder_cache: HashMap::new() }
-    }
-
-    pub fn file(&mut self, m: &'static MimeType) -> (SharedString, SharedString) {
-        let theme = self.theme;
-        self.by_mime
-            .entry(m.name)
-            .or_insert_with(|| (icons::for_mime(theme, m, ICON_SMALL), icons::for_mime(theme, m, ICON_LARGE)))
-            .clone()
-    }
-
-    pub fn folder(&mut self, path: &Path) -> (SharedString, SharedString) {
-        if crate::places::special_folder_icon(path).is_some() {
-            let theme = self.theme;
-            return self
-                .link_folder_cache
-                .entry(path.to_path_buf())
-                .or_insert_with(|| (icons::for_folder(theme, path, ICON_SMALL), icons::for_folder(theme, path, ICON_LARGE)))
-                .clone();
-        }
-        self.folder.clone()
-    }
-}
 
 pub struct DateFmt {
     today: chrono::NaiveDate,
@@ -96,6 +103,22 @@ pub struct DateFmt {
 impl DateFmt {
     pub fn new() -> Self {
         Self { today: Local::now().date_naive() }
+    }
+
+    /// Dùng một `DateFmt` dùng chung cho luồng hiện tại, làm mới "hôm nay" mỗi phút.
+    pub fn with_cached<R>(f: impl FnOnce(&DateFmt) -> R) -> R {
+        use std::cell::RefCell;
+        use std::time::Instant;
+        thread_local! {
+            static CACHED: RefCell<(Instant, DateFmt)> = RefCell::new((Instant::now(), DateFmt::new()));
+        }
+        CACHED.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.0.elapsed().as_secs() >= 60 {
+                *c = (Instant::now(), DateFmt::new());
+            }
+            f(&c.1)
+        })
     }
 
     pub fn format(&self, secs: i64) -> String {
@@ -155,68 +178,105 @@ fn mtime_of(md: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-/// Tạo Entry từ một đường dẫn (dùng cho đọc thư mục và kết quả tìm kiếm).
-pub fn make_entry(path: PathBuf, name: String, res: &mut IconResolver, dates: &DateFmt) -> Option<Entry> {
-    let lmd = std::fs::symlink_metadata(&path).ok()?;
+/// Các trường metadata một mục cần (lấy từ `std::fs::Metadata` hoặc thẳng từ `fstatat`).
+struct RawMeta {
+    is_symlink: bool,
+    is_dir: bool,
+    mode: u32,
+    size: u64,
+    mtime: i64,
+}
+
+fn raw_meta_path(path: &Path) -> Option<RawMeta> {
+    let lmd = std::fs::symlink_metadata(path).ok()?;
     let is_symlink = lmd.file_type().is_symlink();
-    let md = if is_symlink { std::fs::metadata(&path).unwrap_or(lmd) } else { lmd };
+    let md = if is_symlink { std::fs::metadata(path).unwrap_or(lmd) } else { lmd };
     let is_dir = md.is_dir();
-    let mode = crate::sys::mode(&md);
-    let size = if is_dir { 0 } else { md.len() };
-    let mtime = mtime_of(&md);
-    let db = mime::db();
-    let (mime, (icon_small, icon_large)) = if is_dir {
-        (db.directory(), res.folder(&path))
-    } else {
-        let m = db.guess(&path, &name, size, mode & 0o111 != 0);
-        (m, res.file(m))
+    Some(RawMeta { is_symlink, is_dir, mode: crate::sys::mode(&md), size: if is_dir { 0 } else { md.len() }, mtime: mtime_of(&md) })
+}
+
+/// `fstatat` tương đối với thư mục đã mở: kernel chỉ tra một thành phần tên thay vì cả đường dẫn.
+#[cfg(unix)]
+fn raw_meta_at(dirfd: std::os::fd::RawFd, name: &std::ffi::OsStr) -> Option<RawMeta> {
+    use std::os::unix::ffi::OsStrExt;
+    // Tên một thành phần tối đa 255 byte (NAME_MAX): chép vào buffer trên stack thay vì CString.
+    let b = name.as_bytes();
+    if b.len() >= 256 || b.contains(&0) {
+        return None;
+    }
+    let mut c = [0u8; 256];
+    c[..b.len()].copy_from_slice(b);
+    let stat_at = |flags: libc::c_int| {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstatat(dirfd, c.as_ptr().cast(), &mut st, flags) } == 0).then_some(st)
     };
+    let lst = stat_at(libc::AT_SYMLINK_NOFOLLOW)?;
+    let is_symlink = lst.st_mode & libc::S_IFMT == libc::S_IFLNK;
+    let st = if is_symlink { stat_at(0).unwrap_or(lst) } else { lst };
+    let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+    Some(RawMeta {
+        is_symlink,
+        is_dir,
+        mode: st.st_mode as u32,
+        size: if is_dir { 0 } else { st.st_size as u64 },
+        mtime: (st.st_mtime as i64).max(0),
+    })
+}
+
+/// Tạo Entry từ một đường dẫn (dùng cho đọc thư mục và kết quả tìm kiếm).
+pub fn make_entry(path: PathBuf, name: String) -> Option<Entry> {
+    let m = raw_meta_path(&path)?;
+    Some(entry_from(path, name, m))
+}
+
+fn entry_from(path: PathBuf, name: String, m: RawMeta) -> Entry {
+    let db = mime::db();
     let key: Box<str> = name.to_lowercase().into_boxed_str();
-    let tags = crate::tags::read(&path);
-    Some(Entry {
+    let mime = if m.is_dir { db.directory() } else { db.guess_lower(&path, &name, &key, m.size, m.mode & 0o111 != 0) };
+    Entry {
         is_hidden: name.starts_with('.'),
         name: name.into(),
         path,
         key,
-        is_dir,
-        is_symlink,
-        size,
-        mtime,
-        mode,
+        is_dir: m.is_dir,
+        is_symlink: m.is_symlink,
+        size: m.size,
+        mtime: m.mtime,
+        mode: m.mode,
         mime,
-        icon_small,
-        icon_large,
-        size_text: if is_dir { SharedString::default() } else { format_size(size).into() },
-        date_text: dates.format(mtime).into(),
-        child_count: None,
-        tags,
+        child_count: ChildCount::Unknown,
         extra: None,
-    })
+    }
 }
 
 /// Đọc toàn bộ thư mục (gọi trên luồng nền). Stat song song bằng rayon.
-pub fn read_dir(dir: &Path, theme: &'static str) -> Result<Vec<Entry>, String> {
+pub fn read_dir(dir: &Path) -> Result<Vec<Entry>, String> {
     let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
-    let items: Vec<(PathBuf, String)> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| (e.path(), e.file_name().to_string_lossy().into_owned()))
-        .collect();
-    let dates = DateFmt::new();
+    // Vòng đơn luồng chỉ lấy tên; ghép đường dẫn và stat làm song song.
+    let names: Vec<std::ffi::OsString> = rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
     let in_trash = dir == crate::places::trash_files_dir();
-    let chunk = (items.len() / rayon::current_num_threads().max(1)).max(256);
-    let mut entries: Vec<Entry> = items
-        .par_chunks(chunk)
-        .flat_map_iter(|chunk| {
-            let mut res = IconResolver::new(theme);
-            chunk
-                .iter()
-                .filter_map(|(p, n)| make_entry(p.clone(), n.clone(), &mut res, &dates))
-                .collect::<Vec<_>>()
+    #[cfg(unix)]
+    let dirf = std::fs::File::open(dir).ok();
+    let mut entries: Vec<Entry> = names
+        .into_par_iter()
+        .with_min_len(256)
+        .filter_map(|os| {
+            #[cfg(unix)]
+            let meta = match &dirf {
+                Some(f) => raw_meta_at(std::os::fd::AsRawFd::as_raw_fd(f), &os),
+                None => raw_meta_path(&dir.join(&os)),
+            };
+            #[cfg(not(unix))]
+            let meta = raw_meta_path(&dir.join(&os));
+            let meta = meta?;
+            // Một lần cấp phát đúng cỡ (`dir.join` cấp phát rồi realloc — chậm khi nhiều luồng cùng làm).
+            let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 1 + os.len());
+            path.push(dir);
+            path.push(&os);
+            let name = os.into_string().unwrap_or_else(|o| o.to_string_lossy().into_owned());
+            Some(entry_from(path, name, meta))
         })
         .collect();
-    // Ghi nhận file có thẻ vào chỉ mục (để mục "Thẻ" ở panel Địa điểm tìm thấy, kể cả thẻ của Dolphin).
-    let tagged: Vec<(PathBuf, Vec<String>)> = entries.iter().filter(|e| !e.tags.is_empty()).map(|e| (e.path.clone(), e.tags.clone())).collect();
-    crate::tags::observe(&tagged);
     if in_trash {
         let info_dir = crate::places::data_home().join("Trash/info");
         for e in &mut entries {
@@ -226,6 +286,19 @@ pub fn read_dir(dir: &Path, theme: &'static str) -> Result<Vec<Entry>, String> {
         }
     }
     Ok(entries)
+}
+
+/// Ghi nhận file có thẻ vào chỉ mục thẻ (để mục "Thẻ" ở panel Địa điểm tìm thấy, kể cả thẻ do
+/// Dolphin gán). Đọc xattr của từng file nên chạy nền *sau* khi danh sách đã hiện.
+pub fn observe_tags(paths: &[PathBuf]) {
+    let tagged: Vec<(PathBuf, Vec<String>)> = paths
+        .iter()
+        .filter_map(|p| {
+            let t = crate::tags::read(p);
+            (!t.is_empty()).then(|| (p.clone(), t))
+        })
+        .collect();
+    crate::tags::observe(&tagged);
 }
 
 /// Đếm số mục con của các thư mục (cột Kích thước ở Dolphin hiển thị "N mục").
@@ -317,13 +390,13 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 return zo;
             }
         } else {
-            let a_ch = a[i..].chars().next().unwrap_or('\0');
-            let b_ch = b[j..].chars().next().unwrap_or('\0');
-            if a_ch != b_ch {
-                return a_ch.cmp(&b_ch);
+            // So từng byte: thứ tự byte UTF-8 trùng thứ tự code point, và byte chữ số luôn là ASCII
+            // (byte tiếp nối của ký tự nhiều byte không bao giờ là '0'..'9').
+            if ca != cb {
+                return ca.cmp(&cb);
             }
-            i += a_ch.len_utf8();
-            j += b_ch.len_utf8();
+            i += 1;
+            j += 1;
         }
     }
     (ab.len() - i).cmp(&(bb.len() - j))
@@ -337,7 +410,7 @@ pub fn compare(a: &Entry, b: &Entry, key: SortKey, folders_first: bool) -> Order
         SortKey::Name => Ordering::Equal,
         SortKey::Size => {
             if a.is_dir && b.is_dir {
-                a.child_count.unwrap_or(0).cmp(&b.child_count.unwrap_or(0))
+                a.child_count.get().cmp(&b.child_count.get())
             } else {
                 a.size.cmp(&b.size)
             }
@@ -350,6 +423,10 @@ pub fn compare(a: &Entry, b: &Entry, key: SortKey, folders_first: bool) -> Order
 
 /// Sắp xếp danh sách chỉ số (giữ nguyên vector entries để lựa chọn không bị xáo trộn).
 pub fn sort_indices(entries: &[Entry], idx: &mut [u32], key: SortKey, desc: bool, folders_first: bool) {
+    if key == SortKey::Name {
+        sort_by_name(entries, idx, desc, folders_first);
+        return;
+    }
     let cmp = |x: &u32, y: &u32| {
         let (a, b) = (&entries[*x as usize], &entries[*y as usize]);
         let o = if desc {
@@ -368,6 +445,29 @@ pub fn sort_indices(entries: &[Entry], idx: &mut [u32], key: SortKey, desc: bool
         idx.par_sort_unstable_by(cmp);
     } else {
         idx.sort_unstable_by(cmp);
+    }
+}
+
+/// Sắp theo tên: sort một mảng (thư mục?, khoá, chỉ số) nằm liền nhau trong bộ nhớ thay vì nhảy
+/// qua `entries[i]` ở mỗi phép so sánh. Cùng thứ tự với `compare(.., SortKey::Name, ..)`.
+fn sort_by_name(entries: &[Entry], idx: &mut [u32], desc: bool, folders_first: bool) {
+    let mut v: Vec<(bool, &str, u32)> = idx.iter().map(|&i| (entries[i as usize].is_dir, &*entries[i as usize].key, i)).collect();
+    let by_name = |a: &(bool, &str, u32), b: &(bool, &str, u32)| {
+        natural_cmp(a.1, b.1).then_with(|| entries[a.2 as usize].name.cmp(&entries[b.2 as usize].name))
+    };
+    let cmp = |a: &(bool, &str, u32), b: &(bool, &str, u32)| {
+        if folders_first && a.0 != b.0 {
+            return if a.0 { Ordering::Less } else { Ordering::Greater };
+        }
+        if desc { by_name(b, a) } else { by_name(a, b) }
+    };
+    if v.len() > 5000 {
+        v.par_sort_unstable_by(cmp);
+    } else {
+        v.sort_unstable_by(cmp);
+    }
+    for (slot, (_, _, i)) in idx.iter_mut().zip(v) {
+        *slot = i;
     }
 }
 
@@ -448,6 +548,78 @@ pub fn parent_label(p: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// Bản so sánh cũ (giải mã từng ký tự) — để đối chiếu với bản so từng byte.
+    fn natural_cmp_chars(a: &str, b: &str) -> Ordering {
+        let (ab, bb) = (a.as_bytes(), b.as_bytes());
+        let (mut i, mut j) = (0, 0);
+        while i < ab.len() && j < bb.len() {
+            let (ca, cb) = (ab[i], bb[j]);
+            if ca.is_ascii_digit() && cb.is_ascii_digit() {
+                let (si, sj) = (i, j);
+                while i < ab.len() && ab[i] == b'0' { i += 1; }
+                while j < bb.len() && bb[j] == b'0' { j += 1; }
+                let (ni, nj) = (i, j);
+                while i < ab.len() && ab[i].is_ascii_digit() { i += 1; }
+                while j < bb.len() && bb[j].is_ascii_digit() { j += 1; }
+                let ord = (i - ni).cmp(&(j - nj)).then_with(|| ab[ni..i].cmp(&bb[nj..j]));
+                if ord != Ordering::Equal { return ord; }
+                let zo = (ni - si).cmp(&(nj - sj));
+                if zo != Ordering::Equal { return zo; }
+            } else {
+                let a_ch = a[i..].chars().next().unwrap();
+                let b_ch = b[j..].chars().next().unwrap();
+                if a_ch != b_ch { return a_ch.cmp(&b_ch); }
+                i += a_ch.len_utf8();
+                j += b_ch.len_utf8();
+            }
+        }
+        (ab.len() - i).cmp(&(bb.len() - j))
+    }
+
+    const NAMES: &[&str] = &[
+        "file10", "file9", "file09", "file009", "File2", "file2", "ảnh 10", "Ảnh 2", "anh", "ánh", "Đường", "đường",
+        "duong", "z", "Z", "😀 1", "😀 01", "a😀b", "aéb", "a1b", "a01b", "", ".ẩn", "_x", "10", "9", "09", "ü", "u",
+        "日本", "日本2", "dir", "Dir 3", "dir 20",
+    ];
+
+    #[test]
+    fn natural_cmp_bytes_matches_chars() {
+        for a in NAMES {
+            for b in NAMES {
+                let (a, b) = (a.to_lowercase(), b.to_lowercase());
+                assert_eq!(natural_cmp(&a, &b), natural_cmp_chars(&a, &b), "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sort_by_name_matches_compare() {
+        let entries: Vec<Entry> = NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let is_dir = n.starts_with("dir") || n.starts_with("Dir") || i % 5 == 0;
+                entry_from(PathBuf::from(n), n.to_string(), RawMeta { is_symlink: false, is_dir, mode: 0o644, size: 0, mtime: 0 })
+            })
+            .collect();
+        for desc in [false, true] {
+            for ff in [false, true] {
+                let mut fast: Vec<u32> = (0..entries.len() as u32).collect();
+                sort_by_name(&entries, &mut fast, desc, ff);
+                let mut slow: Vec<u32> = (0..entries.len() as u32).collect();
+                slow.sort_by(|x, y| {
+                    let (a, b) = (&entries[*x as usize], &entries[*y as usize]);
+                    if desc {
+                        if ff && a.is_dir != b.is_dir { compare(a, b, SortKey::Name, true) } else { compare(b, a, SortKey::Name, false) }
+                    } else {
+                        compare(a, b, SortKey::Name, ff)
+                    }
+                });
+                assert_eq!(fast, slow, "desc={desc} folders_first={ff}");
+            }
+        }
+    }
+
     #[test]
     fn natural_order() {
         let mut v = vec!["file10", "file2", "File1", "file02", "a", "ảnh", "b"];
@@ -485,7 +657,7 @@ mod bench {
             }
         }
         let t = std::time::Instant::now();
-        let entries = super::read_dir(&d, "breeze").unwrap();
+        let entries = super::read_dir(&d).unwrap();
         let t_read = t.elapsed();
         let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
         let t = std::time::Instant::now();

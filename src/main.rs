@@ -18,6 +18,7 @@ mod clipboard;
 #[path = "clipboard_stub.rs"]
 mod clipboard;
 mod copier;
+mod defaults;
 mod fsmodel;
 mod git;
 mod icons;
@@ -27,6 +28,7 @@ mod pane;
 mod places;
 mod settings;
 mod share;
+mod single;
 mod sys;
 mod tags;
 mod text_input;
@@ -37,15 +39,44 @@ mod window;
 
 use std::path::PathBuf;
 
-use gpui::{App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Application};
 
 fn main() {
-    let start = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let quit = args.iter().any(|a| a == "--quit");
+    let daemon = args.iter().any(|a| a == "--daemon");
+    let set_default = args.iter().any(|a| a == "--set-default");
+    if set_default || args.iter().any(|a| a == "--unset-default") {
+        std::process::exit(run_default_command(set_default));
+    }
+    let start = args
+        .iter()
+        .find(|a| !a.as_encoded_bytes().starts_with(b"--"))
+        .map(|a| single::uri_to_path(a))
         .map(|p| if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) })
+        // Được giao một file (vd. "Mở thư mục chứa"): mở thư mục cha.
+        .map(|p| if p.is_file() { p.parent().map(PathBuf::from).unwrap_or(p) } else { p })
         .filter(|p| p.is_dir())
         .unwrap_or_else(places::home_dir);
+
+    // Đã có instance đang chạy (kể cả chạy nền): giao việc cho nó rồi thoát, không khởi tạo GPUI.
+    // `--daemon` mà đã có instance thì không làm gì.
+    if !daemon {
+        let req = if quit { single::Request::Quit } else { single::Request::Open(start.clone()) };
+        if single::try_forward(&req) || quit {
+            return;
+        }
+    }
+    let requests = single::listen();
+    if daemon {
+        if requests.is_none() {
+            return;
+        }
+        single::set_daemon();
+    }
+    if let Some((tx, _)) = &requests {
+        single::serve_dbus(tx.clone());
+    }
 
     // Nạp trước CSDL MIME và chỉ mục ứng dụng trên luồng nền.
     std::thread::spawn(|| {
@@ -57,33 +88,77 @@ fn main() {
     Application::new().run(move |cx: &mut App| {
         let settings = settings::Settings::load();
         cx.set_global(theme::Theme::for_mode(settings.theme));
-        let (w, h) = (settings.window_w.max(640.), settings.window_h.max(400.));
         cx.set_global(settings);
+        cx.set_global(single::Background::default());
         thumbs::init(cx);
         text_input::bind_keys(cx);
         window::bind_keys(cx);
 
-        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
-        let win = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions { title: Some("KDE Files".into()), ..Default::default() }),
-                    app_id: Some("kde-files".into()),
-                    window_min_size: Some(size(px(560.), px(360.))),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| window::MainWindow::new(start.clone(), window, cx)),
-            )
-            .expect("không mở được cửa sổ");
-        let _ = win;
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.global::<settings::Settings>().save();
-                cx.quit();
-            }
-        })
-        .detach();
+        if !daemon {
+            window::open_main_window(start.clone(), Vec::new(), cx);
+        }
+        cx.on_window_closed(single::on_window_closed).detach();
+        if let Some((_, mut rx)) = requests {
+            cx.spawn(async move |cx| {
+                use futures::StreamExt;
+                while let Some(req) = rx.next().await {
+                    if cx.update(|cx| single::handle(req, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.activate(true);
     });
+}
+
+/// `--set-default` / `--unset-default`: in báo cáo ra terminal. Đặt mặc định mà chưa có instance nào
+/// chạy thì khởi động luôn chế độ chạy nền (không phải đợi đăng nhập lại).
+fn run_default_command(set: bool) -> i32 {
+    let result = if set { defaults::set_default() } else { defaults::unset_default() };
+    match result {
+        Ok(lines) => {
+            for l in lines {
+                println!("{l}");
+            }
+            if set && !single::instance_running() {
+                let spawned = std::env::current_exe().and_then(|exe| {
+                    let mut c = std::process::Command::new(exe);
+                    c.arg("--daemon")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    #[cfg(unix)]
+                    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+                    c.spawn()
+                });
+                if spawned.is_ok() {
+                    println!("✓ Đã khởi động KDE Files chạy nền");
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("Lỗi: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::single::uri_to_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_uri_args() {
+        let p = |s: &str| uri_to_path(std::ffi::OsStr::new(s));
+        assert_eq!(p("/tmp/a b"), PathBuf::from("/tmp/a b"));
+        assert_eq!(p("file:///tmp/a%20b"), PathBuf::from("/tmp/a b"));
+        assert_eq!(p("file://localhost/tmp/x"), PathBuf::from("/tmp/x"));
+        assert_eq!(p("file:///home/s/T%E1%BA%A3i%20v%E1%BB%81"), PathBuf::from("/home/s/Tải về"));
+        assert_eq!(p("file:///tmp/100%"), PathBuf::from("/tmp/100%"));
+        assert_eq!(p("file:///tmp/%zz"), PathBuf::from("/tmp/%zz"));
+    }
 }

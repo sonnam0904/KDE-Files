@@ -2934,6 +2934,7 @@ dependencies = [
  "unicode-segmentation",
  "winresource",
  "x11rb",
+ "zbus",
  "zip",
 ]
 

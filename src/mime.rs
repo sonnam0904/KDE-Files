@@ -184,8 +184,12 @@ impl MimeDb {
 
     /// Đoán MIME chỉ dựa vào tên file. None nếu không khớp glob nào.
     pub fn guess_by_name(&self, name: &str) -> Option<&'static MimeType> {
-        let lower = name.to_lowercase();
-        if let Some(m) = self.by_name.get(&lower) {
+        self.guess_by_name_lower(name, &name.to_lowercase())
+    }
+
+    /// Như `guess_by_name` nhưng nhận sẵn tên viết thường (tránh cấp phát lại khi nạp thư mục).
+    pub fn guess_by_name_lower(&self, name: &str, lower: &str) -> Option<&'static MimeType> {
+        if let Some(m) = self.by_name.get(lower) {
             return Some(self.get(m));
         }
         // Thử phần mở rộng dài nhất trước (vd. "tar.gz" rồi "gz").
@@ -213,7 +217,12 @@ impl MimeDb {
 
     /// Đoán MIME theo tên; nếu không được thì đọc vài byte đầu (magic đơn giản).
     pub fn guess(&self, path: &Path, name: &str, size: u64, executable: bool) -> &'static MimeType {
-        if let Some(m) = self.guess_by_name(name) {
+        self.guess_lower(path, name, &name.to_lowercase(), size, executable)
+    }
+
+    /// Như `guess` nhưng nhận sẵn tên viết thường.
+    pub fn guess_lower(&self, path: &Path, name: &str, lower: &str, size: u64, executable: bool) -> &'static MimeType {
+        if let Some(m) = self.guess_by_name_lower(name, lower) {
             return m;
         }
         if size == 0 {

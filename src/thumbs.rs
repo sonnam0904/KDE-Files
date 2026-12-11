@@ -37,6 +37,14 @@ pub fn init(cx: &mut App) {
     cx.set_global(Thumbs::default());
 }
 
+/// Bỏ toàn bộ thumbnail đã tạo / đang chờ (khi cửa sổ cuối được ẩn để chạy nền).
+pub fn clear(cx: &mut App) {
+    let t = cx.global_mut::<Thumbs>();
+    t.map.clear();
+    t.order.clear();
+    t.queue.clear();
+}
+
 /// Lấy thumbnail nếu đã có; nếu chưa thì xếp hàng tạo (trả None).
 pub fn get(path: &Path, mtime: i64, size: u64, cx: &mut App) -> Option<Arc<RenderImage>> {
     if size > MAX_FILE_SIZE {

@@ -14,6 +14,7 @@
   <img alt="Linux" src="https://img.shields.io/badge/Linux-X11_%7C_Wayland-3d3d44?labelColor=232326&logo=linux&logoColor=white">
   <img alt="Windows" src="https://img.shields.io/badge/Windows-x64-3d3d44?labelColor=232326&logo=windows11&logoColor=white">
   <img alt="macOS" src="https://img.shields.io/badge/macOS-Intel_%7C_Apple_Silicon-3d3d44?labelColor=232326&logo=apple&logoColor=white">
+  <a href="LICENSE"><img alt="Giấy phép MIT" src="https://img.shields.io/badge/gi%E1%BA%A5y_ph%C3%A9p-MIT-3daee9?labelColor=232326"></a>
 </p>
 
 <p align="center">
@@ -65,6 +66,26 @@ cp -r assets/icons/hicolor ~/.local/share/icons/
 install -Dm644 assets/kde-files.desktop ~/.local/share/applications/kde-files.desktop
 ```
 
+## Đặt làm trình quản lý file mặc định (Linux)
+
+Sau khi cài, chạy một lệnh (hoặc chọn **☰ → Đặt làm trình quản lý file mặc định**):
+
+```bash
+kde-files --set-default
+```
+
+Lệnh này, cho riêng người dùng hiện tại:
+
+- mở mọi thư mục bằng KDE Files (thay Files/Nautilus, Dolphin…);
+- nhận **"Mở thư mục chứa" / "Show in folder"** từ Firefox, Chrome, VS Code… (dịch vụ D-Bus `org.freedesktop.FileManager1`);
+- chạy nền từ lúc đăng nhập để thư mục mở gần như tức thì;
+- trên GNOME/Ubuntu: thay "Files" trên Dock bằng KDE Files. Môi trường khác: tự ghim vào thanh tác vụ.
+
+Nếu Nautilus đang chạy, nó vẫn giữ "Mở thư mục chứa" tới khi thoát — chạy `nautilus -q` (đóng các cửa sổ Nautilus) hoặc đăng nhập lại.
+Chế độ chạy nền cần phiên X11; trên Wayland mọi thứ khác vẫn hoạt động.
+
+Hoàn tác (khôi phục đúng thiết lập trước đó): `kde-files --unset-default`. Thoát hẳn tiến trình chạy nền: `kde-files --quit`.
+
 ## Phím tắt
 
 | Phím | Hành động | Phím | Hành động |
@@ -79,3 +100,7 @@ install -Dm644 assets/kde-files.desktop ~/.local/share/applications/kde-files.de
 ## Cảm ơn
 
 [Dolphin](https://apps.kde.org/dolphin/) và KDE cho thiết kế, icon Breeze; [Zed](https://zed.dev) cho GPUI. Dự án độc lập, không thuộc KDE.
+
+## Giấy phép
+
+[MIT](LICENSE) © 2026 sonnam0904

@@ -92,6 +92,41 @@ pub struct Stats {
     pub sel_folders: usize,
 }
 
+/// Các thiết lập quyết định danh sách hiển thị (lọc + sắp xếp). Dùng để tính sẵn thứ tự trên
+/// luồng nền rồi chỉ nhận kết quả nếu thiết lập không đổi trong lúc chờ.
+#[derive(Clone, PartialEq)]
+pub struct ViewSpec {
+    filter: String,
+    show_hidden: bool,
+    searching: bool,
+    sort_key: SortKey,
+    sort_desc: bool,
+    folders_first: bool,
+}
+
+/// Lọc + sắp xếp `entries` theo `spec` (thuần, chạy được trên luồng nền).
+pub fn compute_visible(entries: &[Entry], spec: &ViewSpec) -> (Vec<u32>, Stats) {
+    let f = spec.filter.as_str();
+    let mut v: Vec<u32> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| (spec.show_hidden || !e.is_hidden || spec.searching) && (f.is_empty() || e.key.contains(f)))
+        .map(|(i, _)| i as u32)
+        .collect();
+    fsmodel::sort_indices(entries, &mut v, spec.sort_key, spec.sort_desc, spec.folders_first);
+    let mut st = Stats::default();
+    for &i in &v {
+        let e = &entries[i as usize];
+        if e.is_dir {
+            st.folders += 1;
+        } else {
+            st.files += 1;
+            st.bytes += e.size;
+        }
+    }
+    (v, st)
+}
+
 struct RenameState {
     entry: u32,
     input: Entity<TextInput>,
@@ -355,7 +390,6 @@ impl Pane {
         self.generation += 1;
         let generation = self.generation;
         let path = self.path.clone();
-        let theme = theme(cx).icon_theme;
         self.loading = true;
         if self.tag_view.is_some() {
             self.watcher = None;
@@ -369,11 +403,23 @@ impl Pane {
         }
         let keep_cursor = if fresh { None } else { self.cursor_entry().map(|e| e.path.clone()) };
         let tag = self.tag_view.clone();
+        let spec = self.view_spec();
         let task = cx.background_executor().spawn(async move {
-            match tag {
-                Some(tag) => Ok(tag_entries(&tag, theme)),
-                None => fsmodel::read_dir(&path, theme),
-            }
+            let listed = match tag {
+                Some(tag) => Ok(tag_entries(&tag)),
+                None => fsmodel::read_dir(&path).inspect(|entries| {
+                    // Chỉ mục thẻ: đọc xattr trên luồng riêng, sau khi danh sách đã có.
+                    let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+                    let _ = std::thread::Builder::new()
+                        .name("kde-files-tags".into())
+                        .spawn(move || fsmodel::observe_tags(&paths));
+                }),
+            };
+            // Sắp xếp ở đây để luồng UI không phải sắp 100k mục.
+            listed.map(|entries| {
+                let (v, st) = compute_visible(&entries, &spec);
+                (entries, Some((spec, v, st)))
+            })
         });
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -383,13 +429,15 @@ impl Pane {
                 }
                 this.loading = false;
                 match result {
-                    Ok(entries) => {
+                    Ok((entries, sorted)) => {
                         this.error = None;
-                        this.set_entries(entries, keep_cursor, cx);
+                        this.set_entries(entries, sorted, keep_cursor, cx);
+                        // Danh sách cũ vừa được bỏ: trả heap thừa cho hệ điều hành (nền).
+                        cx.background_executor().spawn(async { crate::sys::release_free_memory() }).detach();
                     }
                     Err(e) => {
                         this.error = Some(e);
-                        this.set_entries(Vec::new(), None, cx);
+                        this.set_entries(Vec::new(), None, None, cx);
                     }
                 }
                 cx.notify();
@@ -398,7 +446,13 @@ impl Pane {
         cx.notify();
     }
 
-    fn set_entries(&mut self, entries: Vec<Entry>, keep_cursor: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn set_entries(
+        &mut self,
+        entries: Vec<Entry>,
+        sorted: Option<(ViewSpec, Vec<u32>, Stats)>,
+        keep_cursor: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         // Đang đổi tên mà thư mục tải lại: chỉ số cũ có thể trỏ sang file khác → tìm lại theo đường dẫn.
         let renaming = self.rename.as_ref().and_then(|r| self.entries.get(r.entry as usize)).map(|e| e.path.clone());
         self.entries = entries;
@@ -418,7 +472,11 @@ impl Pane {
         self.cursor = None;
         self.anchor = None;
         self.hovered = None;
-        self.rebuild_visible();
+        match sorted {
+            // Thứ tự tính sẵn trên luồng nền — chỉ dùng nếu thiết lập lọc/sắp xếp không đổi.
+            Some((spec, v, st)) if spec == self.view_spec() => self.install_visible(v, st),
+            _ => self.rebuild_visible(),
+        }
         let pending = std::mem::take(&mut self.pending_select);
         if !pending.is_empty() {
             let set: HashSet<&Path> = pending.iter().map(|p| p.as_path()).collect();
@@ -499,10 +557,9 @@ impl Pane {
                 }
                 for (i, c) in counts {
                     if let Some(e) = this.entries.get_mut(i as usize) {
-                        e.child_count = c;
-                        e.size_text = match c {
-                            Some(n) => fsmodel::format_count(n).into(),
-                            None => "—".into(),
+                        e.child_count = match c {
+                            Some(n) => fsmodel::ChildCount::Count(n),
+                            None => fsmodel::ChildCount::Failed,
                         };
                     }
                 }
@@ -551,27 +608,23 @@ impl Pane {
 
     // ───────────────────────── Danh sách hiển thị ─────────────────────────
 
-    pub fn rebuild_visible(&mut self) {
-        let f = self.filter_text.as_str();
-        let searching = self.search.is_some() || self.tag_view.is_some();
-        let mut v: Vec<u32> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| (self.show_hidden || !e.is_hidden || searching) && (f.is_empty() || e.key.contains(f)))
-            .map(|(i, _)| i as u32)
-            .collect();
-        fsmodel::sort_indices(&self.entries, &mut v, self.sort_key, self.sort_desc, self.folders_first);
-        let mut st = Stats::default();
-        for &i in &v {
-            let e = &self.entries[i as usize];
-            if e.is_dir {
-                st.folders += 1;
-            } else {
-                st.files += 1;
-                st.bytes += e.size;
-            }
+    fn view_spec(&self) -> ViewSpec {
+        ViewSpec {
+            filter: self.filter_text.clone(),
+            show_hidden: self.show_hidden,
+            searching: self.search.is_some() || self.tag_view.is_some(),
+            sort_key: self.sort_key,
+            sort_desc: self.sort_desc,
+            folders_first: self.folders_first,
         }
+    }
+
+    pub fn rebuild_visible(&mut self) {
+        let (v, st) = compute_visible(&self.entries, &self.view_spec());
+        self.install_visible(v, st);
+    }
+
+    fn install_visible(&mut self, v: Vec<u32>, st: Stats) {
         self.visible = v;
         let (sc, sb, sf) = (self.stats.sel_count, self.stats.sel_bytes, self.stats.sel_folders);
         self.stats = Stats { sel_count: sc, sel_bytes: sb, sel_folders: sf, ..st };
@@ -686,7 +739,8 @@ impl Pane {
 
     /// Tải lại icon (khi đổi theme sáng/tối).
     pub fn theme_changed(&mut self, cx: &mut Context<Self>) {
-        self.load(false, cx);
+        // Icon tra lúc vẽ theo theme hiện tại → chỉ cần vẽ lại.
+        cx.notify();
     }
 
     // ───────────────────────── Lựa chọn ─────────────────────────
@@ -779,6 +833,11 @@ impl Pane {
         self.clear_selection();
         self.recompute_selection_stats();
         cx.notify();
+    }
+
+    /// Chọn các mục này khi lần nạp đang chạy xong (không nạp lại).
+    pub fn set_pending_select(&mut self, paths: Vec<PathBuf>) {
+        self.pending_select = paths;
     }
 
     pub fn select_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -1108,7 +1167,6 @@ impl Pane {
         self.generation += 1;
         let generation = self.generation;
         let root = self.path.clone();
-        let theme = theme(cx).icon_theme;
         let show_hidden = self.show_hidden;
         let (tx, mut rx) = mpsc::unbounded::<Vec<Entry>>();
         let first = Arc::new(AtomicBool::new(true));
@@ -1119,7 +1177,7 @@ impl Pane {
                 return;
             }
             let cancel2 = cancel.clone();
-            std::thread::spawn(move || search_worker(root, query, show_hidden, theme, cancel2, tx));
+            std::thread::spawn(move || search_worker(root, query, show_hidden, cancel2, tx));
             while let Some(batch) = rx.next().await {
                 let first = first.clone();
                 let ok = this
@@ -1255,14 +1313,14 @@ impl Pane {
         }
     }
 
-    fn drag_payload(&self, entry: u32) -> DraggedFiles {
+    fn drag_payload(&self, entry: u32, icon_theme: &'static str) -> DraggedFiles {
         let mut paths = self.selected_paths();
         let e = &self.entries[entry as usize];
         if !self.selected[entry as usize] {
             paths = vec![e.path.clone()];
         }
         let label: SharedString = if paths.len() > 1 { format!("{} mục", paths.len()).into() } else { e.name.clone() };
-        DraggedFiles { paths, icon: e.icon_large.clone(), label }
+        DraggedFiles { paths, icon: e.icon(icon_theme, true), label }
     }
 
     fn handle_drop(&mut self, paths: Vec<PathBuf>, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1277,7 +1335,7 @@ impl Pane {
     // ───────────────────────── Dựng giao diện mục ─────────────────────────
 
     fn item_icon(&self, e: &Entry, size: f32, cx: &mut App) -> AnyElement {
-        let base = if size <= 24. { e.icon_small.clone() } else { e.icon_large.clone() };
+        let base = e.icon(theme(cx).icon_theme, size > 24.);
         let mut thumb: Option<AnyElement> = None;
         if self.show_preview && size >= 32. && e.is_image() {
             if e.mime.name == "image/svg+xml" {
@@ -1348,7 +1406,7 @@ impl Pane {
         let is_dir = e.is_dir;
         let dest = e.path.clone();
         let dest2 = e.path.clone();
-        let payload = self.drag_payload(entry);
+        let payload = self.drag_payload(entry, theme(cx).icon_theme);
         let mut d = div()
             .id(("item", entry as usize))
             .rounded(px(4.))
@@ -1462,7 +1520,7 @@ impl Pane {
                     .text_size(px(11.))
                     .text_color(th.text_muted)
                     .truncate()
-                    .child(e.size_text.clone())
+                    .child(e.size_text())
             });
             let cell = self
                 .item_shell(entry, cx)
@@ -1520,7 +1578,7 @@ impl Pane {
                     .pr(px(10.))
                     .text_color(th.text_muted)
                     .truncate()
-                    .child(e.size_text.clone()),
+                    .child(e.size_text()),
             )
             .child(
                 div()
@@ -1529,7 +1587,7 @@ impl Pane {
                     .pl(px(4.))
                     .text_color(th.text_muted)
                     .truncate()
-                    .child(e.date_text.clone()),
+                    .child(e.date_text()),
             )
             .child(
                 div()
@@ -2089,14 +2147,12 @@ fn expand_path(s: &str) -> PathBuf {
 }
 
 /// Các mục cho chế độ xem thẻ (gọi trên luồng nền).
-fn tag_entries(tag: &str, theme: &'static str) -> Vec<Entry> {
-    let mut res = fsmodel::IconResolver::new(theme);
-    let dates = fsmodel::DateFmt::new();
+fn tag_entries(tag: &str) -> Vec<Entry> {
     crate::tags::files_with(tag)
         .into_iter()
         .filter_map(|p| {
             let name = p.file_name()?.to_string_lossy().to_string();
-            let mut e = fsmodel::make_entry(p, name, &mut res, &dates)?;
+            let mut e = fsmodel::make_entry(p, name)?;
             e.extra = Some(fsmodel::parent_label(&e.path).into());
             Some(e)
         })
@@ -2108,12 +2164,9 @@ fn search_worker(
     root: PathBuf,
     query: String,
     show_hidden: bool,
-    theme: &'static str,
     cancel: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<Vec<Entry>>,
 ) {
-    let mut res = fsmodel::IconResolver::new(theme);
-    let dates = fsmodel::DateFmt::new();
     let mut batch = Vec::new();
     let mut last = Instant::now();
     let mut stack = vec![root];
@@ -2133,7 +2186,7 @@ fn search_worker(
                 stack.push(e.path());
             }
             if name.to_lowercase().contains(&query) {
-                if let Some(mut entry) = fsmodel::make_entry(e.path(), name, &mut res, &dates) {
+                if let Some(mut entry) = fsmodel::make_entry(e.path(), name) {
                     entry.extra = Some(fsmodel::parent_label(&entry.path).into());
                     batch.push(entry);
                     total += 1;

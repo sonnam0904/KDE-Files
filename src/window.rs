@@ -40,6 +40,38 @@ actions!(
     ]
 );
 
+/// Mở một cửa sổ chính mới tại `start`.
+pub fn open_main_window(start: PathBuf, select: Vec<PathBuf>, cx: &mut App) {
+    let (w, h) = {
+        let s = cx.global::<Settings>();
+        (s.window_w.max(640.), s.window_h.max(400.))
+    };
+    let bounds = gpui::Bounds::centered(None, gpui::size(px(w), px(h)), cx);
+    let opened = cx.open_window(
+        gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions { title: Some("KDE Files".into()), ..Default::default() }),
+            app_id: Some("kde-files".into()),
+            window_min_size: Some(gpui::size(px(560.), px(360.))),
+            ..Default::default()
+        },
+        |window, cx| {
+            crate::single::watch_close(window, cx);
+            cx.new(|cx| {
+                let mut w = MainWindow::new(start, window, cx);
+                w.select_initial(select, cx);
+                w
+            })
+        },
+    );
+    if let Err(e) = opened {
+        eprintln!("không mở được cửa sổ: {e}");
+        if cx.windows().is_empty() {
+            crate::single::quit(cx);
+        }
+    }
+}
+
 pub fn bind_keys(cx: &mut App) {
     let c = Some("FileManager");
     cx.bind_keys([
@@ -171,6 +203,9 @@ pub enum Cmd {
     SortDesc(bool),
     FoldersFirst,
     ToggleTheme,
+    ToggleKeepRunning,
+    /// Đặt (true) / bỏ (false) KDE Files làm trình quản lý file mặc định.
+    SetDefault(bool),
     AddToPlaces(PathBuf),
     RemovePlace(PathBuf),
     Unmount(String, PathBuf),
@@ -433,6 +468,13 @@ impl MainWindow {
         this
     }
 
+    /// Chọn sẵn các mục này khi thư mục đầu tiên nạp xong ("Mở thư mục chứa").
+    pub fn select_initial(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if !paths.is_empty() {
+            self.pane().update(cx, |p, _| p.set_pending_select(paths));
+        }
+    }
+
     fn new_pane(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
         let pane = cx.new(|cx| Pane::new(path, cx));
         let sub = cx.subscribe_in(&pane, window, Self::on_pane_event);
@@ -554,7 +596,7 @@ impl MainWindow {
                 let idx = idx.unwrap_or(self.active_tab);
                 if self.tabs.len() <= 1 {
                     if idx == self.active_tab {
-                        window.remove_window();
+                        crate::single::close_window(window.window_handle(), cx);
                     }
                     return;
                 }
@@ -736,9 +778,27 @@ impl MainWindow {
                     pane.update(cx, |p, cx| p.reload(cx));
                 }
             }
-            Cmd::Quit => {
-                cx.global::<Settings>().save();
-                cx.quit();
+            Cmd::Quit => crate::single::quit_command(window.window_handle(), cx),
+            Cmd::SetDefault(set) => {
+                let title = if set { "Đặt làm trình quản lý file mặc định" } else { "Bỏ làm trình quản lý file mặc định" };
+                let task = cx.background_executor().spawn(async move {
+                    if set { crate::defaults::set_default() } else { crate::defaults::unset_default() }
+                });
+                self._tasks.push(cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.dialog = Some(match result {
+                            Ok(lines) => Dialog::Text { title: title.into(), body: lines.join("\n") },
+                            Err(e) => Dialog::Text { title: format!("{title} — lỗi"), body: e },
+                        });
+                        cx.notify();
+                    });
+                }));
+            }
+            Cmd::ToggleKeepRunning => {
+                let s = cx.global_mut::<Settings>();
+                s.keep_running = !s.keep_running;
+                s.save();
             }
             Cmd::Open => pane.update(cx, |p, cx| p.activate_selection(cx)),
             Cmd::OpenWith(app) => {
@@ -1349,7 +1409,7 @@ impl MainWindow {
                 }
                 rows.push(("Sửa đổi".into(), fsmodel::format_full_date(e.mtime)));
                 let dirs = if e.is_dir { vec![e.path.clone()] } else { vec![] };
-                (vec![e.path.clone()], e.name.to_string(), e.icon_large.clone(), rows, dirs)
+                (vec![e.path.clone()], e.name.to_string(), e.icon(theme(cx).icon_theme, true), rows, dirs)
             } else {
                 let files_size: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
                 let rows = vec![
@@ -1506,10 +1566,23 @@ impl MainWindow {
             ));
         }
         // Gán thẻ (xattr user.xdg.tags — tương thích Dolphin).
+        // Thẻ chung của mọi mục đang chọn (đọc xattr lúc mở menu; dừng sớm khi giao đã rỗng).
+        let common_tags: Vec<String> = {
+            let mut it = sel.iter();
+            let mut common = it.next().map(|e| e.tags()).unwrap_or_default();
+            for e in it {
+                if common.is_empty() {
+                    break;
+                }
+                let t = e.tags();
+                common.retain(|x| t.contains(x));
+            }
+            common
+        };
         let mut tag_items: Vec<MenuItem> = crate::tags::all()
             .into_iter()
             .map(|t| {
-                let all_have = sel.iter().all(|e| e.tags.contains(&t));
+                let all_have = common_tags.contains(&t);
                 MenuItem::new(t.clone(), None, Cmd::ToggleTag(paths.clone(), t, !all_have), cx).checked(all_have)
             })
             .collect();
@@ -1675,7 +1748,7 @@ impl MainWindow {
             MenuItem::new("Thư mục…", Some("folder-new"), Cmd::NewFolder, cx).key("F10"),
             MenuItem::new("Tệp văn bản…", Some("text-plain"), Cmd::NewFile, cx),
         ];
-        vec![
+        let mut v = vec![
             MenuItem::sub("Tạo mới", Some("document-new"), create, cx),
             MenuItem::new("Thẻ mới", Some("tab-new"), Cmd::NewTab, cx).key("Ctrl+T"),
             MenuItem::new(undo_label, Some("edit-undo"), Cmd::Undo, cx).key("Ctrl+Z").enabled(!self.undo.is_empty()),
@@ -1695,11 +1768,27 @@ impl MainWindow {
             MenuItem::new("Thanh lọc", Some("view-filter"), Cmd::Filter, cx).checked(p.filter.is_some()).key("Ctrl+I"),
             MenuItem::new("Chia đôi khung xem", Some("view-split-left-right"), Cmd::ToggleSplit, cx).checked(self.tab().panes.len() > 1).key("F3"),
             MenuItem::new("Giao diện tối", Some("color-management"), Cmd::ToggleTheme, cx).checked(theme(cx).mode == ThemeMode::Dark),
+        ];
+        if cfg!(target_os = "linux") {
+            v.push(if crate::defaults::is_default() {
+                MenuItem::new("Bỏ làm trình quản lý file mặc định", Some("edit-undo"), Cmd::SetDefault(false), cx)
+            } else {
+                MenuItem::new("Đặt làm trình quản lý file mặc định", Some("starred"), Cmd::SetDefault(true), cx)
+            });
+        }
+        if crate::single::supported() {
+            v.push(
+                MenuItem::new("Chạy nền khi đóng cửa sổ", Some("system-run"), Cmd::ToggleKeepRunning, cx)
+                    .checked(cx.global::<Settings>().keep_running),
+            );
+        }
+        v.extend([
             MenuItem::sep(),
             MenuItem::new("Mở Terminal", Some("utilities-terminal"), Cmd::OpenTerminal(None), cx).key("Shift+F4"),
             MenuItem::new("Giới thiệu", Some("help-about"), Cmd::About, cx),
             MenuItem::new("Thoát", Some("application-exit"), Cmd::Quit, cx).key("Ctrl+Q"),
-        ]
+        ]);
+        v
     }
 
     fn subdir_menu(&self, dir: &Path, cx: &App) -> Vec<MenuItem> {
@@ -2131,16 +2220,17 @@ impl MainWindow {
             let p = pane.read(cx);
             if let Some(e) = p.info_entry() {
                 let mut rows = vec![("Loại".to_string(), e.type_text().to_string())];
-                rows.push(("Kích thước".into(), if e.is_dir { e.size_text.to_string() } else { fsmodel::format_size(e.size) }));
-                rows.push(("Sửa đổi".into(), e.date_text.to_string()));
-                if !e.tags.is_empty() {
-                    rows.push(("Thẻ".into(), e.tags.join(", ")));
+                rows.push(("Kích thước".into(), e.size_text().to_string()));
+                rows.push(("Sửa đổi".into(), e.date_text().to_string()));
+                let tags = e.tags();
+                if !tags.is_empty() {
+                    rows.push(("Thẻ".into(), tags.join(", ")));
                 }
                 if let Some(x) = &e.extra {
                     rows.push(("Vị trí".into(), x.to_string()));
                 }
                 let preview = (e.is_image() && p.show_preview).then(|| (e.path.clone(), e.mtime, e.size, e.mime.name));
-                (e.icon_large.clone(), e.name.to_string(), rows, preview, Some(e.path.clone()))
+                (e.icon(theme(cx).icon_theme, true), e.name.to_string(), rows, preview, Some(e.path.clone()))
             } else if p.stats.sel_count > 1 {
                 let rows = vec![
                     ("Đã chọn".into(), format!("{} mục ({} thư mục)", p.stats.sel_count, p.stats.sel_folders)),
@@ -2221,7 +2311,10 @@ impl MainWindow {
             let s = &p.stats;
             let text = if let Some(e) = p.hovered.and_then(|h| p.entries.get(h as usize)) {
                 if e.is_dir {
-                    if e.size_text.is_empty() { e.name.to_string() } else { format!("{} ({})", e.name, e.size_text) }
+                    {
+                        let st = e.size_text();
+                        if st.is_empty() { e.name.to_string() } else { format!("{} ({})", e.name, st) }
+                    }
                 } else {
                     format!("{} ({}, {})", e.name, e.type_text(), fsmodel::format_size(e.size))
                 }

@@ -138,7 +138,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dir = "kde-files-$env:VERSION-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "pkg\$dir", dist | Out-Null
-          Copy-Item target\release\kde-files.exe, README.md "pkg\$dir\"
+          Copy-Item target\release\kde-files.exe, README.md, LICENSE "pkg\$dir\"
           Compress-Archive -Path "pkg\$dir" -DestinationPath "dist\$dir.zip"
           Get-ChildItem dist
 
@@ -161,6 +161,7 @@ jobs:
           APP="pkg/KDE Files.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
           cp target/universal/kde-files "$APP/Contents/MacOS/kde-files"
+          cp LICENSE "$APP/Contents/Resources/LICENSE"
 
           # Icon .icns từ các PNG có sẵn.
           ICONSET=pkg/kde-files.iconset; mkdir -p "$ICONSET"
@@ -217,8 +218,11 @@ jobs:
     needs: [version, build]
     runs-on: ubuntu-latest
     steps:
+      # Checkout đầu nhánh (không phải commit kích hoạt) để "Re-run failed jobs" vẫn phát hành được
+      # khi lần trước đã đẩy commit "chore(release)" nhưng lỗi lúc đẩy tag (lỗi tạm thời của GitHub).
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
