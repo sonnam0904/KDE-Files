@@ -27,9 +27,10 @@
 
 | | KDE Files | Nautilus 46.4 | COSMIC Files 1.6 |
 |---|--:|--:|--:|
-| Mở thư mục 100.000 file | **1,31 s** | 5,78 s | 11,17 s |
-| CPU khi mở thư mục đó | **0,98 s** | 4,78 s | 11,26 s |
-| RAM khi mở thư mục đó | **292 MB** | ~400 MB | 324 MB |
+| Mở thư mục 100.000 file | **0,52 s** | 5,78 s | 11,17 s |
+| … khi KDE Files đang chạy nền (`--set-default`) | **0,28 s** | | |
+| CPU khi mở thư mục đó | **0,57 s** | 4,78 s | 11,26 s |
+| RAM khi mở thư mục đó | **196 MB** | ~400 MB | 324 MB |
 | Sao chép 20.000 file × 4 KiB | **0,29 s** | 1,37 s | |
 | Sao chép 200 file × 1 MiB | **0,021 s** | 0,064 s | |
 
