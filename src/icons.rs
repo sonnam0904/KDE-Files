@@ -95,7 +95,12 @@ pub fn lookup(theme: &'static str, name: &str, size: u32) -> Option<SharedString
     if let Some(v) = cache.lock().unwrap().get(&key) {
         return v.clone();
     }
-    let found = if name.starts_with('/') {
+    let dark = theme == "breeze-dark";
+    // Bộ icon flat của KDE Files trước (icon nhỏ → glyph nét, icon lớn → thư mục/file phẳng).
+    let flat = if size <= 24 { crate::flaticons::glyph(name, dark) } else { crate::flaticons::large(name, size) };
+    let found = if let Some(p) = flat {
+        Some(p.to_string())
+    } else if name.starts_with('/') {
         Path::new(name).exists().then(|| name.to_string())
     } else {
         [theme, "breeze", "hicolor", "Adwaita", "Pop", "gnome"]
@@ -119,7 +124,13 @@ pub fn lookup_any(theme: &'static str, names: &[&str], size: u32) -> Option<Shar
 }
 
 /// Icon cho một loại MIME (có dự phòng theo generic-icon / MIME cha).
-pub fn for_mime(theme: &'static str, mime: &MimeType, size: u32) -> SharedString {
+pub fn for_mime(_theme: &'static str, mime: &MimeType, size: u32) -> SharedString {
+    crate::flaticons::file(mime, size)
+}
+
+/// Icon theo icon theme hệ thống (không dùng bộ flat) — giữ lại cho nơi cần icon gốc.
+#[allow(dead_code)]
+pub fn for_mime_system(theme: &'static str, mime: &MimeType, size: u32) -> SharedString {
     if let Some(p) = lookup(theme, mime.icon, size) {
         return p;
     }
@@ -142,9 +153,8 @@ pub fn for_mime(theme: &'static str, mime: &MimeType, size: u32) -> SharedString
 }
 
 /// Icon thư mục, có xét các thư mục đặc biệt (Home, Tài liệu, Tải về…).
-pub fn for_folder(theme: &'static str, path: &Path, size: u32) -> SharedString {
-    let name = crate::places::special_folder_icon(path).unwrap_or("folder");
-    lookup_any(theme, &[name, "folder", "inode-directory"], size).unwrap_or_default()
+pub fn for_folder(_theme: &'static str, path: &Path, size: u32) -> SharedString {
+    crate::flaticons::folder(crate::places::special_folder_icon(path), size)
 }
 
 /// Icon hành động (thanh công cụ, menu) — cỡ 16.

@@ -416,6 +416,7 @@ impl Focusable for MainWindow {
 
 impl MainWindow {
     pub fn new(start: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::flaticons::set_scale(window.scale_factor());
         let focus = cx.focus_handle();
         window.focus(&focus);
         let mut this = Self {
@@ -1434,7 +1435,7 @@ impl MainWindow {
                 }
                 rows.push(("Sửa đổi".into(), fsmodel::format_full_date(e.mtime)));
                 let dirs = if e.is_dir { vec![e.path.clone()] } else { vec![] };
-                (vec![e.path.clone()], e.name.to_string(), e.icon(theme(cx).icon_theme, true), rows, dirs)
+                (vec![e.path.clone()], e.name.to_string(), e.icon(theme(cx).icon_theme, 64), rows, dirs)
             } else {
                 let files_size: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
                 let rows = vec![
@@ -2056,7 +2057,7 @@ impl MainWindow {
             let active = tag_view.is_none() && current == place.path;
             let icon_name = if place.path == places::trash_files_dir() && !self.trash_empty { "user-trash-full" } else { place.icon };
             let icon = icons::lookup_any(th.icon_theme, &[icon_name, "folder"], 16).unwrap_or_default();
-            let (hover, hover_b, sel, sel_b) = (th.hover_bg, th.hover_border, th.sel_bg, th.sel_border);
+            let (hover, hover_b, sel, sel_b) = (th.hover_bg, th.hover_border, th.sel_bg, th.hover_border);
             let path = place.path.clone();
             let path2 = place.path.clone();
             let path3 = place.path.clone();
@@ -2081,11 +2082,11 @@ impl MainWindow {
                     .mx(px(4.))
                     .h(px(if place.usage.is_some() { 38. } else { 28. }))
                     .px(px(8.))
-                    .rounded(px(4.))
+                    .rounded(px(crate::theme::RADIUS))
                     .border_1()
                     .cursor_pointer()
                     .text_color(th.text)
-                    .when(active, |d| d.bg(sel).border_color(sel_b))
+                    .when(active, |d| d.bg(sel).border_color(sel_b).font_weight(FontWeight::MEDIUM))
                     .when(!active, |d| d.border_color(gpui::transparent_black()).hover(move |s| s.bg(hover).border_color(hover_b)))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.run(Cmd::Navigate(path.clone()), w, cx);
@@ -2167,7 +2168,7 @@ impl MainWindow {
         let tag_icon = icons::lookup_any(th.icon_theme, &["tag", "bookmark"], 16).unwrap_or_default();
         for (i, tag) in all_tags.into_iter().enumerate() {
             let active = tag_view.as_deref() == Some(tag.as_str());
-            let (hover, hover_b, sel, sel_b) = (th.hover_bg, th.hover_border, th.sel_bg, th.sel_border);
+            let (hover, hover_b, sel, sel_b) = (th.hover_bg, th.hover_border, th.sel_bg, th.hover_border);
             let (t1, t2, t3) = (tag.clone(), tag.clone(), tag.clone());
             col = col.child(
                 div()
@@ -2178,11 +2179,11 @@ impl MainWindow {
                     .mx(px(4.))
                     .h(px(28.))
                     .px(px(8.))
-                    .rounded(px(4.))
+                    .rounded(px(crate::theme::RADIUS))
                     .border_1()
                     .cursor_pointer()
                     .text_color(th.text)
-                    .when(active, |d| d.bg(sel).border_color(sel_b))
+                    .when(active, |d| d.bg(sel).border_color(sel_b).font_weight(FontWeight::MEDIUM))
                     .when(!active, |d| d.border_color(gpui::transparent_black()).hover(move |s| s.bg(hover).border_color(hover_b)))
                     .on_click(cx.listener(move |this, _, w, cx| this.run(Cmd::ShowTag(t1.clone()), w, cx)))
                     .on_mouse_down(
@@ -2255,7 +2256,7 @@ impl MainWindow {
                     rows.push(("Vị trí".into(), x.to_string()));
                 }
                 let preview = (e.is_image() && p.show_preview).then(|| (e.path.clone(), e.mtime, e.size, e.mime.name));
-                (e.icon(theme(cx).icon_theme, true), e.name.to_string(), rows, preview, Some(e.path.clone()))
+                (e.icon(theme(cx).icon_theme, 96), e.name.to_string(), rows, preview, Some(e.path.clone()))
             } else if p.stats.sel_count > 1 {
                 let rows = vec![
                     ("Đã chọn".into(), format!("{} mục ({} thư mục)", p.stats.sel_count, p.stats.sel_folders)),
@@ -2384,9 +2385,9 @@ impl MainWindow {
                     div()
                         .w(px(90.))
                         .h(px(8.))
-                        .rounded(px(4.))
+                        .rounded(px(crate::theme::RADIUS))
                         .bg(th.border)
-                        .child(div().h_full().rounded(px(4.)).w(px(90. * used)).bg(if used > 0.9 { th.danger } else { th.accent })),
+                        .child(div().h_full().rounded(px(crate::theme::RADIUS)).w(px(90. * used)).bg(if used > 0.9 { th.danger } else { th.accent })),
                 )
         });
         let job = self.jobs.first().map(|j| {
@@ -2404,9 +2405,9 @@ impl MainWindow {
                     div()
                         .w(px(140.))
                         .h(px(8.))
-                        .rounded(px(4.))
+                        .rounded(px(crate::theme::RADIUS))
                         .bg(th.border)
-                        .child(div().h_full().rounded(px(4.)).w(px(140. * frac.min(1.))).bg(th.accent)),
+                        .child(div().h_full().rounded(px(crate::theme::RADIUS)).w(px(140. * frac.min(1.))).bg(th.accent)),
                 )
                 .child(
                     ui::tool_button("job-cancel", "process-stop", None, false, true, cx)
@@ -2431,7 +2432,7 @@ impl MainWindow {
                 .id("git-branch")
                 .px(px(6.))
                 .py(px(2.))
-                .rounded(px(3.))
+                .rounded(px(crate::theme::RADIUS))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .child(t)
@@ -2501,11 +2502,11 @@ impl MainWindow {
             .flex()
             .flex_col()
             .min_w(px(230.))
-            .py(px(4.))
+            .py(px(5.))
             .bg(th.menu_bg)
             .border_1()
-            .border_color(th.border_strong)
-            .rounded(px(5.))
+            .border_color(th.border)
+            .rounded(px(crate::theme::RADIUS_LG))
             .shadow_lg()
             .text_color(th.text)
             .occlude()
@@ -2519,7 +2520,7 @@ impl MainWindow {
             let has_sub = !it.submenu.is_empty();
             let enabled = it.enabled;
             let cmd = it.cmd.clone();
-            let (hover, hover_b) = (th.sel_bg, th.sel_border);
+            let (hover, hover_b) = (th.sel_bg, th.hover_border);
             let check: AnyElement = match it.checked {
                 Some(true) => div().w(px(16.)).flex().justify_center().text_color(th.accent).child("✓").into_any_element(),
                 Some(false) => div().w(px(16.)).into_any_element(),
@@ -2537,7 +2538,7 @@ impl MainWindow {
                 .h(px(28.))
                 .mx(px(4.))
                 .px(px(8.))
-                .rounded(px(3.))
+                .rounded(px(crate::theme::RADIUS))
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .when(!enabled, |d| d.text_color(th.text_disabled))
@@ -2758,7 +2759,7 @@ impl MainWindow {
                         .max_h(px(460.))
                         .overflow_scroll()
                         .p(px(8.))
-                        .rounded(px(4.))
+                        .rounded(px(crate::theme::RADIUS))
                         .bg(th.view_bg)
                         .border_1()
                         .border_color(th.border)
@@ -2791,7 +2792,7 @@ impl MainWindow {
                                 .id(SharedString::from(format!("fmt-{}", f.ext())))
                                 .px(px(10.))
                                 .py(px(4.))
-                                .rounded(px(4.))
+                                .rounded(px(crate::theme::RADIUS))
                                 .border_1()
                                 .cursor_pointer()
                                 .border_color(if on { th.accent } else { th.border_strong })
@@ -2901,7 +2902,7 @@ impl MainWindow {
                             .bg(th.window_bg)
                             .border_1()
                             .border_color(th.border_strong)
-                            .rounded(px(6.))
+                            .rounded(px(crate::theme::RADIUS_LG))
                             .shadow_lg()
                             .text_color(th.text)
                             .child(
@@ -3019,7 +3020,7 @@ impl Render for MainWindow {
         for (i, p) in tab.panes.iter().enumerate() {
             let active = i == tab.active;
             if i > 0 {
-                panes = panes.child(div().w(px(1.)).h_full().bg(th.border_strong));
+                panes = panes.child(div().w(px(1.)).h_full().bg(th.border));
             }
             panes = panes.child(
                 div()

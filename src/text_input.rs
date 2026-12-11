@@ -636,7 +636,7 @@ impl Render for TextInput {
                         .bg(th.input_bg)
                         .border_1()
                         .border_color(if focused { th.accent } else { th.border_strong })
-                        .rounded(px(3.))
+                        .rounded(px(crate::theme::RADIUS))
                 } else {
                     inner
                 }

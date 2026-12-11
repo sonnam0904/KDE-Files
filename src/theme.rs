@@ -1,4 +1,4 @@
-//! Bảng màu Breeze (Plasma 6) — sáng & tối. Lưu dưới dạng Global để mọi view đọc.
+//! Bảng màu flat hiện đại — sáng & tối. Lưu dưới dạng Global để mọi view đọc.
 
 use gpui::{App, Global, Hsla, Rgba, rgb, rgba};
 
@@ -49,28 +49,28 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
-            window_bg: rgb(0xeff0f1),
+            window_bg: rgb(0xf4f5f7),
             view_bg: rgb(0xffffff),
-            view_alt_bg: rgb(0xf7f7f8),
-            header_bg: rgb(0xdee0e2),
-            text: rgb(0x232629),
-            text_muted: rgb(0x707d8a),
-            text_disabled: rgb(0xa0a8b0),
-            border: rgba(0x23262922),
-            border_strong: rgba(0x23262940),
-            accent: rgb(0x3daee9),
+            view_alt_bg: rgb(0xf9fafb),
+            header_bg: rgb(0xf4f5f7),
+            text: rgb(0x1f2329),
+            text_muted: rgb(0x687180),
+            text_disabled: rgb(0xa6adb8),
+            border: rgba(0x0f172a14),
+            border_strong: rgba(0x0f172a26),
+            accent: rgb(0x3b82f6),
             accent_text: rgb(0xffffff),
-            sel_bg: rgba(0x3daee955),
-            sel_border: rgba(0x3daee9cc),
-            hover_bg: rgba(0x3daee922),
-            hover_border: rgba(0x3daee966),
-            button_hover: rgba(0x3daee933),
-            button_pressed: rgba(0x3daee966),
+            sel_bg: rgba(0x3b82f629),
+            sel_border: rgba(0x3b82f666),
+            hover_bg: rgba(0x0f172a0b),
+            hover_border: rgba(0x0f172a00),
+            button_hover: rgba(0x0f172a0f),
+            button_pressed: rgba(0x3b82f62b),
             input_bg: rgb(0xffffff),
             menu_bg: rgb(0xffffff),
-            shadow: gpui::hsla(0., 0., 0., 0.25),
-            danger: rgb(0xda4453),
-            overlay: rgba(0x00000040),
+            shadow: gpui::hsla(220. / 360., 0.3, 0.1, 0.16),
+            danger: rgb(0xef4444),
+            overlay: rgba(0x0f172a4d),
             icon_theme: "breeze",
         }
     }
@@ -78,28 +78,28 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            window_bg: rgb(0x202326),
-            view_bg: rgb(0x141618),
-            view_alt_bg: rgb(0x1b1d20),
-            header_bg: rgb(0x292c30),
-            text: rgb(0xfcfcfc),
-            text_muted: rgb(0xa1a9b1),
-            text_disabled: rgb(0x6e757c),
-            border: rgba(0xfcfcfc1f),
-            border_strong: rgba(0xfcfcfc3a),
-            accent: rgb(0x3daee9),
+            window_bg: rgb(0x1b1c20),
+            view_bg: rgb(0x141518),
+            view_alt_bg: rgb(0x18191c),
+            header_bg: rgb(0x1b1c20),
+            text: rgb(0xe8eaed),
+            text_muted: rgb(0x9aa1ab),
+            text_disabled: rgb(0x5f6670),
+            border: rgba(0xffffff14),
+            border_strong: rgba(0xffffff26),
+            accent: rgb(0x3b82f6),
             accent_text: rgb(0xffffff),
-            sel_bg: rgba(0x3daee955),
-            sel_border: rgba(0x3daee9cc),
-            hover_bg: rgba(0x3daee926),
-            hover_border: rgba(0x3daee966),
-            button_hover: rgba(0x3daee933),
-            button_pressed: rgba(0x3daee966),
-            input_bg: rgb(0x141618),
-            menu_bg: rgb(0x292c30),
+            sel_bg: rgba(0x3b82f64d),
+            sel_border: rgba(0x3b82f680),
+            hover_bg: rgba(0xffffff0d),
+            hover_border: rgba(0xffffff00),
+            button_hover: rgba(0xffffff12),
+            button_pressed: rgba(0x3b82f63d),
+            input_bg: rgb(0x111215),
+            menu_bg: rgb(0x23252a),
             shadow: gpui::hsla(0., 0., 0., 0.5),
-            danger: rgb(0xda4453),
-            overlay: rgba(0x00000066),
+            danger: rgb(0xf87171),
+            overlay: rgba(0x00000080),
             icon_theme: "breeze-dark",
         }
     }
@@ -116,6 +116,23 @@ pub fn theme(cx: &App) -> &Theme {
     cx.global::<Theme>()
 }
 
-/// Kích thước chữ chuẩn (≈10pt Noto Sans của KDE).
+/// Kích thước chữ chuẩn.
 pub const FONT_SIZE: f32 = 13.0;
-pub const FONT_FAMILY: &str = "Noto Sans";
+/// Inter (nhúng sẵn trong binary — giao diện giống nhau trên mọi máy, đủ dấu tiếng Việt).
+pub const FONT_FAMILY: &str = "Inter";
+/// Bo góc chuẩn (nút, ô nhập, mục chọn) và bo góc lớn (menu, hộp thoại).
+pub const RADIUS: f32 = 6.0;
+pub const RADIUS_LG: f32 = 10.0;
+
+/// Nạp font Inter nhúng trong binary (giấy phép OFL — assets/fonts/OFL.txt).
+pub fn load_fonts(cx: &App) {
+    let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Medium.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Bold.ttf")),
+    ];
+    if let Err(e) = cx.text_system().add_fonts(fonts) {
+        eprintln!("kde-files: không nạp được font Inter: {e}");
+    }
+}

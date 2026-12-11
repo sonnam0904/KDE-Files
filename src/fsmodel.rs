@@ -61,8 +61,8 @@ impl Entry {
 
     /// Icon theo theme: thư mục đặc biệt (Tải về, Ảnh…) hoặc theo MIME. Tra lúc vẽ, chỉ cho dòng
     /// đang hiện (cache toàn cục trong `icons`), thay vì lưu 2 chuỗi trong mỗi mục.
-    pub fn icon(&self, theme: &'static str, large: bool) -> SharedString {
-        let size = if large { ICON_LARGE } else { ICON_SMALL };
+    /// `size` = cỡ hiển thị (px logic) — icon được dựng đúng cỡ đó cho nét.
+    pub fn icon(&self, theme: &'static str, size: u32) -> SharedString {
         if self.is_dir {
             icons::for_folder(theme, &self.path, size)
         } else {

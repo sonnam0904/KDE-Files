@@ -36,7 +36,7 @@
 
 ## Tính năng
 
-- **Giao diện Dolphin:** 3 chế độ xem (Biểu tượng, Thu gọn, Chi tiết), zoom bằng <kbd>Ctrl</kbd>+cuộn chuột, breadcrumb, nhiều thẻ, chia đôi khung, bảng màu Breeze sáng/tối.
+- **Giao diện Dolphin:** 3 chế độ xem (Biểu tượng, Thu gọn, Chi tiết), zoom bằng <kbd>Ctrl</kbd>+cuộn chuột, breadcrumb, nhiều thẻ, chia đôi khung, giao diện flat sáng/tối với font Inter và bộ icon riêng.
 - **Panel Địa điểm:** thư mục người dùng, Thùng rác, ổ đĩa kèm thanh mức sử dụng, đánh dấu, mục Thẻ.
 - **Thao tác file:** cắt/sao chép/dán (dán qua lại với Dolphin, Nautilus), đổi tên tại chỗ, Thùng rác, hoàn tác, kéo-thả, tìm kiếm, lọc.
 - **Git:** biểu tượng trạng thái trên file, nhánh ở thanh trạng thái, commit/push/pull/diff/log ngay trong menu chuột phải.
@@ -56,7 +56,7 @@ Tải bản mới nhất ở [Releases](https://github.com/sonnam0904/KDE-Files/
 | Windows | `kde-files-<phiên bản>-windows-x86_64.zip` (giải nén, chạy `kde-files.exe`) |
 | macOS (Intel + Apple Silicon) | `kde-files-<phiên bản>-macos-universal.dmg` |
 
-KDE Files được thiết kế cho Linux. Bản Windows/macOS chạy được nhưng thiếu một số tính năng (thẻ trên Windows, danh sách ổ đĩa, clipboard file) và cần icon theme Breeze để hiển thị icon.
+KDE Files được thiết kế cho Linux. Bản Windows/macOS chạy được nhưng thiếu một số tính năng (thẻ trên Windows, danh sách ổ đĩa, clipboard file) icon ứng dụng trong menu "Mở bằng" lấy từ icon theme hệ thống.
 
 Build từ mã nguồn:
 
@@ -100,7 +100,7 @@ Hoàn tác (khôi phục đúng thiết lập trước đó): `kde-files --unset
 
 ## Cảm ơn
 
-[Dolphin](https://apps.kde.org/dolphin/) và KDE cho thiết kế, icon Breeze; [Zed](https://zed.dev) cho GPUI. Dự án độc lập, không thuộc KDE.
+[Dolphin](https://apps.kde.org/dolphin/) và KDE cho thiết kế; [Zed](https://zed.dev) cho GPUI; font [Inter](https://rsms.me/inter/) (OFL) và icon [Lucide](https://lucide.dev) (ISC). Dự án độc lập, không thuộc KDE.
 
 ## Giấy phép
 

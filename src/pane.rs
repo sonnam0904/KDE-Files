@@ -52,10 +52,10 @@ impl Render for DragPreview {
             .gap(px(6.))
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(4.))
+            .rounded(px(crate::theme::RADIUS))
             .bg(th.menu_bg)
             .border_1()
-            .border_color(th.sel_border)
+            .border_color(th.border)
             .text_color(th.text)
             .text_size(px(12.))
             .opacity(0.9)
@@ -1317,7 +1317,10 @@ impl Pane {
             self.open_entry(entry, cx);
             return;
         }
-        if ev.modifiers.control {
+        if ev.modifiers.control && ev.modifiers.shift {
+            // Ctrl+Shift+click: thêm cả đoạn từ mục neo tới mục này, giữ lựa chọn cũ.
+            self.select_range(entry, true);
+        } else if ev.modifiers.control {
             let s = &mut self.selected[entry as usize];
             *s = !*s;
             self.cursor = Some(entry);
@@ -1375,7 +1378,7 @@ impl Pane {
             paths = vec![e.path.clone()];
         }
         let label: SharedString = if paths.len() > 1 { format!("{} mục", paths.len()).into() } else { e.name.clone() };
-        DraggedFiles { paths, icon: e.icon(icon_theme, true), label }
+        DraggedFiles { paths, icon: e.icon(icon_theme, 32), label }
     }
 
     fn handle_drop(&mut self, paths: Vec<PathBuf>, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1390,7 +1393,7 @@ impl Pane {
     // ───────────────────────── Dựng giao diện mục ─────────────────────────
 
     fn item_icon(&self, e: &Entry, size: f32, cx: &mut App) -> AnyElement {
-        let base = e.icon(theme(cx).icon_theme, size > 24.);
+        let base = e.icon(theme(cx).icon_theme, size.round() as u32);
         let mut thumb: Option<AnyElement> = None;
         if self.show_preview && size >= 32. && e.is_image() {
             if e.mime.name == "image/svg+xml" {
@@ -1464,7 +1467,7 @@ impl Pane {
         let payload = self.drag_payload(entry, theme(cx).icon_theme);
         let mut d = div()
             .id(("item", entry as usize))
-            .rounded(px(4.))
+            .rounded(px(crate::theme::RADIUS))
             .border_1()
             .border_color(gpui::transparent_black())
             .on_mouse_down(
@@ -1500,12 +1503,12 @@ impl Pane {
                 cx.new(|_| DragPreview { icon: d.icon.clone(), label: d.label.clone() })
             });
         if selected {
-            d = d.bg(th.sel_bg).border_color(th.sel_border);
+            d = d.bg(th.sel_bg);
         } else {
             let (hb, hbo) = (th.hover_bg, th.hover_border);
             d = d.hover(move |s| s.bg(hb).border_color(hbo));
             if is_cursor {
-                d = d.border_color(th.hover_border);
+                d = d.border_color(th.sel_border);
             }
         }
         if is_dir {
@@ -1891,7 +1894,7 @@ impl Pane {
             .h(px(30.))
             .items_center()
             .px(px(4.))
-            .rounded(px(4.))
+            .rounded(px(crate::theme::RADIUS))
             .border_1()
             .overflow_hidden();
         if let Some((input, needs_focus, _)) = &mut self.location_edit {
@@ -1912,7 +1915,7 @@ impl Pane {
             let bg = if th.mode == crate::theme::ThemeMode::Light { th.view_bg } else { th.input_bg };
             return frame
                 .bg(bg)
-                .border_color(th.border_strong)
+                .border_color(th.border)
                 .gap(px(6.))
                 .child(ui::icon(icon, 16.))
                 .child(div().text_color(th.text_muted).child("Thẻ"))
@@ -1944,7 +1947,7 @@ impl Pane {
                 .flex_none()
                 .px(px(5.))
                 .py(px(3.))
-                .rounded(px(3.))
+                .rounded(px(crate::theme::RADIUS))
                 .cursor_pointer()
                 .text_color(th.text)
                 .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
@@ -1970,7 +1973,7 @@ impl Pane {
                 .flex_none()
                 .px(px(3.))
                 .py(px(3.))
-                .rounded(px(3.))
+                .rounded(px(crate::theme::RADIUS))
                 .cursor_pointer()
                 .text_color(th.text_muted)
                 .hover(move |s| s.bg(hover))
@@ -1998,7 +2001,7 @@ impl Pane {
         let bg = if th.mode == crate::theme::ThemeMode::Light { th.view_bg } else { th.input_bg };
         frame
             .bg(bg)
-            .border_color(th.border_strong)
+            .border_color(th.border)
             .cursor_text()
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.emit(PaneEvent::Activated);
@@ -2021,10 +2024,8 @@ impl Pane {
                     .my(px(4.))
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(if err { th.danger } else { th.accent })
-                    .bg(if err { gpui::rgba(0xda445322) } else { th.hover_bg })
+                    .rounded(px(crate::theme::RADIUS))
+                    .bg(if err { gpui::rgba(0xef44441f) } else { th.sel_bg })
                     .text_color(th.text)
                     .child(ui::action_icon(if err { "dialog-error" } else { "dialog-information" }, cx))
                     .child(div().flex_1().child(msg))

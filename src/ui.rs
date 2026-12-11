@@ -37,9 +37,7 @@ pub fn tool_button(
         .gap(px(6.))
         .h(px(30.))
         .px(px(7.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(gpui::transparent_black())
+        .rounded(px(crate::theme::RADIUS))
         .child(action_icon(icon_name, cx).when(!enabled, |i| i.opacity(0.4)));
     if let Some(l) = label {
         b = b.child(
@@ -49,12 +47,11 @@ pub fn tool_button(
         );
     }
     if active {
-        b = b.bg(th.button_pressed).border_color(th.sel_border);
+        b = b.bg(th.button_pressed);
     }
     if enabled {
-        let hover = th.button_hover;
-        let border = th.hover_border;
-        b = b.hover(move |s| s.bg(hover).border_color(border)).cursor_pointer();
+        let hover = if active { th.button_pressed } else { th.button_hover };
+        b = b.hover(move |s| s.bg(hover)).cursor_pointer();
     }
     b
 }
@@ -68,21 +65,22 @@ pub fn dialog_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let th = theme(cx);
-    let hover = th.button_hover;
+    // Nút chính: nền accent đặc; nút phụ: nền xám nhạt, không viền.
+    let (bg, fg) = if primary { (th.accent, th.accent_text) } else { (th.button_hover, th.text) };
+    let hover_op = 0.85;
     div()
         .id(id)
-        .px(px(14.))
-        .py(px(5.))
-        .min_w(px(80.))
+        .px(px(16.))
+        .py(px(6.))
+        .min_w(px(84.))
         .flex()
         .justify_center()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(if primary { th.accent } else { th.border_strong })
-        .bg(if primary { th.sel_bg } else { th.window_bg })
-        .text_color(th.text)
+        .rounded(px(crate::theme::RADIUS))
+        .bg(bg)
+        .text_color(fg)
+        .font_weight(gpui::FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(move |s| s.bg(hover))
+        .hover(move |s| s.opacity(hover_op))
         .on_click(on_click)
         .child(label.into())
         .into_any_element()

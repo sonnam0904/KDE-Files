@@ -19,6 +19,8 @@ mod clipboard;
 mod clipboard;
 mod copier;
 mod defaults;
+mod flaticons;
+mod glyphs;
 mod fsmodel;
 mod git;
 mod icons;
@@ -49,12 +51,14 @@ fn main() {
     if set_default || args.iter().any(|a| a == "--unset-default") {
         std::process::exit(run_default_command(set_default));
     }
-    let start = args
+    let arg = args
         .iter()
         .find(|a| !a.as_encoded_bytes().starts_with(b"--"))
         .map(|a| single::uri_to_path(a))
-        .map(|p| if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) })
-        // Được giao một file (vd. "Mở thư mục chứa"): mở thư mục cha.
+        .map(|p| if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) });
+    // Được giao một file (vd. "Mở thư mục chứa"): mở thư mục cha và chọn sẵn file đó.
+    let select: Vec<PathBuf> = arg.iter().filter(|p| p.is_file()).cloned().collect();
+    let start = arg
         .map(|p| if p.is_file() { p.parent().map(PathBuf::from).unwrap_or(p) } else { p })
         .filter(|p| p.is_dir())
         .unwrap_or_else(places::home_dir);
@@ -62,7 +66,13 @@ fn main() {
     // Đã có instance đang chạy (kể cả chạy nền): giao việc cho nó rồi thoát, không khởi tạo GPUI.
     // `--daemon` mà đã có instance thì không làm gì.
     if !daemon {
-        let req = if quit { single::Request::Quit } else { single::Request::Open(start.clone()) };
+        let req = if quit {
+            single::Request::Quit
+        } else if !select.is_empty() {
+            single::Request::Reveal(select.clone())
+        } else {
+            single::Request::Open(start.clone())
+        };
         if single::try_forward(&req) || quit {
             return;
         }
@@ -87,6 +97,7 @@ fn main() {
 
     Application::new().run(move |cx: &mut App| {
         let settings = settings::Settings::load();
+        theme::load_fonts(cx);
         cx.set_global(theme::Theme::for_mode(settings.theme));
         cx.set_global(settings);
         cx.set_global(single::Background::default());
@@ -95,7 +106,7 @@ fn main() {
         window::bind_keys(cx);
 
         if !daemon {
-            window::open_main_window(start.clone(), Vec::new(), cx);
+            window::open_main_window(start.clone(), select.clone(), cx);
         }
         cx.on_window_closed(single::on_window_closed).detach();
         if let Some((_, mut rx)) = requests {
