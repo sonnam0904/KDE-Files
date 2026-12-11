@@ -78,6 +78,8 @@ pub enum PaneEvent {
     Undoable(UndoOp),
     /// Yêu cầu trả focus về cửa sổ (sau khi đóng ô nhập).
     ReturnFocus,
+    /// Mở file nén mà ứng dụng mặc định là trình quản lý file → giải nén tại chỗ.
+    Extract { path: PathBuf, mime: String },
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
@@ -184,6 +186,10 @@ pub struct Pane {
     watcher: Option<notify::RecommendedWatcher>,
     watch_task: Option<Task<()>>,
     type_ahead: (String, Instant),
+    /// Chữ đang soạn trong bộ gõ (preedit), chưa xác nhận.
+    type_ahead_marked: String,
+    /// Số ký tự đầu của preedit thuộc lần gõ trước (bỏ qua khi tìm).
+    type_ahead_skip: usize,
     pending_select: Vec<PathBuf>,
     pending_rename: Option<PathBuf>,
     pub hovered: Option<u32>,
@@ -241,6 +247,8 @@ impl Pane {
             watcher: None,
             watch_task: None,
             type_ahead: (String::new(), Instant::now()),
+            type_ahead_marked: String::new(),
+            type_ahead_skip: 0,
             pending_select: Vec::new(),
             pending_rename: None,
             hovered: None,
@@ -919,25 +927,61 @@ impl Pane {
         }
     }
 
-    /// Tìm nhanh theo ký tự gõ (type-ahead) như Dolphin.
-    pub fn type_ahead(&mut self, ch: &str, cx: &mut Context<Self>) {
-        if self.type_ahead.1.elapsed() > Duration::from_millis(900) {
+    /// Tìm nhanh theo ký tự gõ (type-ahead) như Dolphin. `marked` = chữ đang soạn trong bộ gõ
+    /// (preedit, chưa xác nhận): tìm ngay theo nó. So khớp không phân biệt dấu tiếng Việt:
+    /// "tai" khớp "Tài liệu".
+    ///
+    /// Bộ gõ tiếng Việt (fcitx/ibus) giữ cả từ trong preedit tới khi gõ dấu cách, nên sau khi
+    /// dừng gõ, lần gõ tiếp nối thêm vào từ cũ ("tai" → "taitep"): phần cũ được bỏ qua.
+    pub fn type_ahead(&mut self, text: &str, marked: bool, cx: &mut Context<Self>) {
+        if text.chars().any(char::is_control) {
+            return;
+        }
+        let expired = self.type_ahead.1.elapsed() > Duration::from_millis(900);
+        if expired {
             self.type_ahead.0.clear();
         }
-        self.type_ahead.0.push_str(&ch.to_lowercase());
+        let text = text.to_lowercase();
+        if marked {
+            if expired {
+                self.type_ahead_skip =
+                    if text.starts_with(self.type_ahead_marked.as_str()) { self.type_ahead_marked.chars().count() } else { 0 };
+            }
+            self.type_ahead_marked = text;
+        } else {
+            // Xác nhận chữ đang soạn (hoặc phím thường khi không có preedit).
+            let piece: String = if self.type_ahead_marked.is_empty() { text } else { text.chars().skip(self.type_ahead_skip).collect() };
+            self.type_ahead_marked.clear();
+            self.type_ahead_skip = 0;
+            self.type_ahead.0.push_str(&piece);
+        }
         self.type_ahead.1 = Instant::now();
-        let q = self.type_ahead.0.clone();
+        let q: String = self.type_ahead.0.chars().chain(self.type_ahead_marked.chars().skip(self.type_ahead_skip)).collect();
+        // Chỉ dấu cách thì không tìm.
+        if q.trim().is_empty() || self.visible.is_empty() {
+            self.type_ahead.0.clear();
+            return;
+        }
         let start = self.cursor.and_then(|c| self.visible_pos(c)).unwrap_or(0);
         let n = self.visible.len();
-        let single = q.chars().count() == 1;
+        // Một ký tự đã xác nhận: nhảy tới mục kế tiếp; còn lại: tìm từ vị trí hiện tại.
+        let next = !marked && q.chars().count() == 1;
         for k in 0..n {
-            // Một ký tự: nhảy tới mục kế tiếp; nhiều ký tự: tìm từ vị trí hiện tại.
-            let pos = (start + k + if single { 1 } else { 0 }) % n;
-            if self.entries[self.visible[pos] as usize].key.starts_with(q.as_str()) {
+            let pos = (start + k + usize::from(next)) % n;
+            if starts_with_folded(&self.entries[self.visible[pos] as usize].key, &q) {
                 self.cursor_to(pos, false, cx);
                 return;
             }
         }
+    }
+
+    pub fn type_ahead_marked_len(&self) -> usize {
+        self.type_ahead_marked.encode_utf16().count()
+    }
+
+    pub fn type_ahead_unmark(&mut self) {
+        let m = std::mem::take(&mut self.type_ahead_marked);
+        self.type_ahead.0.extend(m.chars().skip(std::mem::take(&mut self.type_ahead_skip)));
     }
 
     // ───────────────────────── Mở / kích hoạt ─────────────────────────
@@ -947,6 +991,17 @@ impl Pane {
         let path = e.path.clone();
         if e.is_dir {
             self.navigate(path, cx);
+        } else {
+            let mime = e.mime.name;
+            self.open_file(path, mime, cx);
+        }
+    }
+
+    /// Mở file bằng ứng dụng mặc định. Với file nén mà mặc định là một trình quản lý file
+    /// (GNOME gán Nautilus cho .zip, .tar…), tự giải nén thay vì bật trình quản lý file đó.
+    fn open_file(&mut self, path: PathBuf, mime: &str, cx: &mut Context<Self>) {
+        if crate::archive::is_archive(mime) && ops::default_is_file_manager(mime) {
+            cx.emit(PaneEvent::Extract { path, mime: mime.to_string() });
         } else if let Err(err) = ops::open_default(&path) {
             self.show_message(err, true, cx);
         }
@@ -960,9 +1015,9 @@ impl Pane {
                 return;
             }
         }
-        let files: Vec<PathBuf> = sel.iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect();
-        for f in files {
-            let _ = ops::open_default(&f);
+        let files: Vec<(PathBuf, &'static str)> = sel.iter().filter(|e| !e.is_dir).map(|e| (e.path.clone(), e.mime.name)).collect();
+        for (f, mime) in files {
+            self.open_file(f, mime, cx);
         }
     }
 
@@ -2205,5 +2260,46 @@ fn search_worker(
     }
     if !batch.is_empty() {
         let _ = tx.unbounded_send(batch);
+    }
+}
+
+/// Bỏ dấu tiếng Việt của một chữ thường ("ằ" → 'a', "đ" → 'd').
+fn fold_vi(c: char) -> char {
+    const GROUPS: [(&str, char); 7] = [
+        ("àáảãạăằắẳẵặâầấẩẫậ", 'a'),
+        ("èéẻẽẹêềếểễệ", 'e'),
+        ("ìíỉĩị", 'i'),
+        ("òóỏõọôồốổỗộơờớởỡợ", 'o'),
+        ("ùúủũụưừứửữự", 'u'),
+        ("ỳýỷỹỵ", 'y'),
+        ("đ", 'd'),
+    ];
+    if c.is_ascii() {
+        return c;
+    }
+    GROUPS.iter().find(|(g, _)| g.contains(c)).map_or(c, |&(_, b)| b)
+}
+
+/// `name` bắt đầu bằng `prefix`, so sánh sau khi bỏ dấu (cả hai đã viết thường).
+fn starts_with_folded(name: &str, prefix: &str) -> bool {
+    // Bỏ cả dấu dạng tổ hợp (tên file NFD, vd. tạo trên macOS).
+    let base = |c: &char| !('\u{300}'..='\u{36f}').contains(c);
+    let mut it = name.chars().filter(base);
+    prefix.chars().filter(base).all(|p| it.next().is_some_and(|c| fold_vi(c) == fold_vi(p)))
+}
+
+#[cfg(test)]
+mod type_ahead_tests {
+    use super::starts_with_folded;
+
+    #[test]
+    fn folded_prefix() {
+        assert!(starts_with_folded("tài liệu", "tai"));
+        assert!(starts_with_folded("tài liệu", "tài l"));
+        assert!(starts_with_folded("đường", "duong"));
+        assert!(starts_with_folded("ta\u{300}i", "tài"));
+        assert!(starts_with_folded("setupplus.zip", "setup"));
+        assert!(!starts_with_folded("tài", "tàix"));
+        assert!(!starts_with_folded("sau", "su"));
     }
 }

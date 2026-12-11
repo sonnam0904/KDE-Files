@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString,
-    Subscription, Task, Window, actions, anchored, deferred, div, img, prelude::*, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, DragMoveEvent, ElementInputHandler, Entity, EntityInputHandler,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point,
+    Render, SharedString, Subscription, Task, UTF16Selection, Window, actions, anchored, canvas, deferred, div, img,
+    prelude::*, px,
 };
 
 use crate::archive;
@@ -216,7 +217,8 @@ pub enum Cmd {
     Git(GitOp),
     Compress(archive::Format, Vec<PathBuf>),
     /// (file nén, mime, "giải nén thông minh tại đây")
-    Extract(PathBuf, String, bool),
+    /// (file nén, MIME, smart = "Giải nén tại đây", mở cửa sổ mới cho thư mục kết quả)
+    Extract(PathBuf, String, bool, bool),
     AskCompressTo(Vec<PathBuf>),
     CompressTo(archive::Format, Vec<PathBuf>, String),
     SetCompressFormat(archive::Format),
@@ -532,6 +534,7 @@ impl MainWindow {
             }
             PaneEvent::Undoable(op) => self.push_undo(op.clone()),
             PaneEvent::ReturnFocus => window.focus(&self.focus),
+            PaneEvent::Extract { path, mime } => self.run(Cmd::Extract(path.clone(), mime.clone(), true, true), window, cx),
         }
     }
 
@@ -950,11 +953,19 @@ impl MainWindow {
                     });
                 }));
             }
-            Cmd::Extract(path, mime, smart) => {
+            Cmd::Extract(path, mime, smart, open) => {
                 let label = format!("Đang giải nén \"{}\"", path.file_name().unwrap_or_default().to_string_lossy());
-                self.start_job(label, cx, move |cancel, prog| {
-                    archive::extract(&path, &mime, smart, cancel, prog).map(|p| vec![p])
+                // Mở bằng click đúp: giải nén xong thì mở thư mục kết quả trong cửa sổ mới.
+                let then: Option<Box<dyn FnOnce(&[PathBuf], &mut App)>> = open.then(|| {
+                    Box::new(|created: &[PathBuf], cx: &mut App| {
+                        if let Some(dir) = created.first().filter(|p| p.is_dir()).cloned() {
+                            cx.defer(move |cx| open_main_window(dir, Vec::new(), cx));
+                        }
+                    }) as Box<dyn FnOnce(&[PathBuf], &mut App)>
                 });
+                self.start_job_then(label, cx, move |cancel, prog| {
+                    archive::extract(&path, &mime, smart, cancel, prog).map(|p| vec![p])
+                }, then);
             }
         }
         cx.notify();
@@ -1082,6 +1093,17 @@ impl MainWindow {
         cx: &mut Context<Self>,
         work: impl FnOnce(&AtomicBool, &Progress) -> Result<Vec<PathBuf>, String> + Send + 'static,
     ) {
+        self.start_job_then(label, cx, work, None);
+    }
+
+    /// Như `start_job`, thêm `then` chạy với các đường dẫn đã tạo khi thành công.
+    fn start_job_then(
+        &mut self,
+        label: String,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&AtomicBool, &Progress) -> Result<Vec<PathBuf>, String> + Send + 'static,
+        then: Option<Box<dyn FnOnce(&[PathBuf], &mut App)>>,
+    ) {
         let id = self.next_job;
         self.next_job += 1;
         let progress = Arc::new(Progress::default());
@@ -1100,6 +1122,9 @@ impl MainWindow {
                         this.push_undo(UndoOp::Copy { created: created.clone() });
                         this.notify_msg(format!("Hoàn tất: \"{name}\""), cx);
                         let in_view = created.first().and_then(|p| p.parent()) == Some(pane.read(cx).path.as_path());
+                        if let Some(then) = then {
+                            then(&created, cx);
+                        }
                         if in_view {
                             pane.update(cx, |p, cx| p.select_paths(created, cx));
                         }
@@ -1559,8 +1584,8 @@ impl MainWindow {
                 "Giải nén",
                 Some("archive-extract"),
                 vec![
-                    MenuItem::new("Giải nén tại đây", Some("archive-extract"), Cmd::Extract(e.path.clone(), e.mime.name.to_string(), true), cx),
-                    MenuItem::new(format!("Giải nén vào \"{stem}/\""), Some("folder-new"), Cmd::Extract(e.path.clone(), e.mime.name.to_string(), false), cx),
+                    MenuItem::new("Giải nén tại đây", Some("archive-extract"), Cmd::Extract(e.path.clone(), e.mime.name.to_string(), true, false), cx),
+                    MenuItem::new(format!("Giải nén vào \"{stem}/\""), Some("folder-new"), Cmd::Extract(e.path.clone(), e.mime.name.to_string(), false, false), cx),
                 ],
                 cx,
             ));
@@ -2897,20 +2922,49 @@ impl MainWindow {
         )
     }
 
-    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Chữ gõ vào danh sách file (phím thường lẫn chữ từ bộ gõ fcitx/ibus) → tìm nhanh.
+    fn type_ahead_input(&mut self, text: &str, marked: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus.is_focused(window) || self.dialog.is_some() || self.menu.is_some() {
             return;
         }
-        let m = ev.keystroke.modifiers;
-        if m.control || m.alt || m.platform {
-            return;
-        }
-        if let Some(ch) = &ev.keystroke.key_char {
-            if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) && ch != " " {
-                let ch = ch.clone();
-                self.pane().update(cx, |p, cx| p.type_ahead(&ch, cx));
-            }
-        }
+        self.pane().update(cx, |p, cx| p.type_ahead(text, marked, cx));
+    }
+}
+
+/// Danh sách file nhận chữ qua input handler: GPUI chỉ chuyển chữ do bộ gõ (IME) gửi tới vùng có
+/// input handler, nên thiếu nó thì gõ tìm nhanh không chạy khi bật fcitx/ibus.
+impl EntityInputHandler for MainWindow {
+    fn text_for_range(&mut self, _: std::ops::Range<usize>, _: &mut Option<std::ops::Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        None
+    }
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        None
+    }
+    fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        let n = self.pane().read(cx).type_ahead_marked_len();
+        (n > 0).then_some(0..n)
+    }
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.pane().update(cx, |p, _| p.type_ahead_unmark());
+    }
+    fn replace_text_in_range(&mut self, _: Option<std::ops::Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.type_ahead_input(text, false, window, cx);
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.type_ahead_input(text, true, window, cx);
+    }
+    fn bounds_for_range(&mut self, _: std::ops::Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
     }
 }
 
@@ -2991,7 +3045,14 @@ impl Render for MainWindow {
             .text_color(th.text)
             .font_family(FONT_FAMILY)
             .text_size(px(FONT_SIZE))
-            .on_key_down(cx.listener(Self::on_key_down))
+            .child({
+                let (focus, this) = (self.focus.clone(), cx.entity());
+                canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, this), cx)
+                })
+                .absolute()
+                .size_full()
+            })
             .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<ResizePanel>, window, cx| {
                 let right = ev.drag(cx).0;
                 let x = f32::from(ev.event.position.x);

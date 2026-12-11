@@ -539,12 +539,11 @@ fn build_index() -> AppIndex {
             }
         }
     }
-    // Ứng dụng mặc định từ mimeapps.list.
+    // Ứng dụng mặc định từ mimeapps.list, theo thứ tự ưu tiên của chuẩn freedesktop: mỗi thư mục
+    // (config người dùng → config hệ thống → data người dùng → data hệ thống) xét
+    // `<desktop>-mimeapps.list` trước `mimeapps.list`. Bỏ qua ứng dụng chưa cài.
     let mut defaults = HashMap::new();
-    let mut lists = vec![places::config_home().join("mimeapps.list"), places::data_home().join("applications/mimeapps.list")];
-    lists.push(PathBuf::from("/usr/share/applications/mimeapps.list"));
-    lists.push(PathBuf::from("/usr/share/applications/defaults.list"));
-    for l in lists {
+    for l in mimeapps_lists() {
         let Ok(s) = fs::read_to_string(&l) else { continue };
         let mut sect = "";
         for line in s.lines() {
@@ -557,13 +556,62 @@ fn build_index() -> AppIndex {
                 continue;
             }
             if let Some((m, apps)) = line.split_once('=') {
-                if let Some(first) = apps.split(';').find(|a| !a.is_empty()) {
-                    defaults.entry(m.to_string()).or_insert_with(|| first.to_string());
+                if let Some(first) = apps.split(';').map(str::trim).find(|a| seen.contains(*a)) {
+                    defaults.entry(m.trim().to_string()).or_insert_with(|| first.to_string());
                 }
             }
         }
     }
     AppIndex { by_mime, defaults }
+}
+
+fn mimeapps_lists() -> Vec<PathBuf> {
+    let desktops: Vec<String> = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| d.to_lowercase())
+        .collect();
+    let split = |var: &str, def: &str| -> Vec<PathBuf> {
+        let v = std::env::var(var).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| def.into());
+        v.split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect()
+    };
+    let mut dirs = vec![places::config_home()];
+    dirs.extend(split("XDG_CONFIG_DIRS", "/etc/xdg"));
+    dirs.push(places::data_home().join("applications"));
+    dirs.extend(split("XDG_DATA_DIRS", "/usr/local/share:/usr/share").into_iter().map(|d| d.join("applications")));
+    let mut v = Vec::new();
+    for d in &dirs {
+        for de in &desktops {
+            v.push(d.join(format!("{de}-mimeapps.list")));
+        }
+        v.push(d.join("mimeapps.list"));
+    }
+    // Định dạng cũ (defaults.list), ưu tiên thấp nhất.
+    v.push(places::data_home().join("applications/defaults.list"));
+    v.extend(split("XDG_DATA_DIRS", "/usr/local/share:/usr/share").into_iter().map(|d| d.join("applications/defaults.list")));
+    v
+}
+
+/// Trình quản lý file (kể cả KDE Files): khi là ứng dụng mặc định của file nén, "mở" nghĩa là
+/// giải nén tại chỗ — KDE Files tự làm thay vì để `xdg-open` bật một trình quản lý file khác.
+const FILE_MANAGERS: &[&str] = &[
+    "org.gnome.Nautilus.desktop",
+    "nautilus.desktop",
+    "kde-files.desktop",
+    "org.kde.dolphin.desktop",
+    "nemo.desktop",
+    "caja.desktop",
+    "thunar.desktop",
+    "pcmanfm.desktop",
+    "pcmanfm-qt.desktop",
+    "com.system76.CosmicFiles.desktop",
+];
+
+/// Ứng dụng mặc định của loại MIME này là một trình quản lý file?
+pub fn default_is_file_manager(mime: &str) -> bool {
+    let idx = APPS.get_or_init(build_index);
+    idx.defaults.get(mime).is_some_and(|d| FILE_MANAGERS.contains(&d.as_str()))
 }
 
 /// Khởi tạo chỉ mục ứng dụng trên luồng nền (gọi lúc khởi động).
