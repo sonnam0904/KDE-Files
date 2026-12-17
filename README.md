@@ -7,7 +7,6 @@
   Giao diện và phím tắt của Dolphin, viết bằng Rust + GPUI.
 </p>
 
-
 <p align="center">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-3d3d44?labelColor=232326&logo=rust&logoColor=white">
   <img alt="GPUI" src="https://img.shields.io/badge/GPUI-0.2.2-3d3d44?labelColor=232326">
