@@ -1,3 +1,9 @@
+## [1.3.0](https://github.com/sonnam0904/KDE-Files/compare/v1.2.0...v1.3.0) (2026-12-17)
+
+### Features
+
+* drag & drop to send files ([1def2da](https://github.com/sonnam0904/KDE-Files/commit/1def2da873cfa9c927809bf320d028f1eb398349))
+
 ## [1.2.0](https://github.com/sonnam0904/KDE-Files/compare/v1.1.0...v1.2.0) (2026-12-11)
 
 ### Features
