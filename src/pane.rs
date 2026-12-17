@@ -1500,6 +1500,9 @@ impl Pane {
                 }
             }))
             .on_drag(payload, |d, _, _, cx| {
+                // Kéo ra ngoài cửa sổ → thả được vào ứng dụng khác (XDND, X11).
+                #[cfg(target_os = "linux")]
+                crate::xdnd::start(d.paths.clone(), d.icon.to_string());
                 cx.new(|_| DragPreview { icon: d.icon.clone(), label: d.label.clone() })
             });
         if selected {

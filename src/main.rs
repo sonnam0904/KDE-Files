@@ -38,6 +38,8 @@ mod theme;
 mod thumbs;
 mod ui;
 mod window;
+#[cfg(target_os = "linux")]
+mod xdnd;
 
 use std::path::PathBuf;
 

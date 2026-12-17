@@ -38,7 +38,7 @@
 
 - **Giao diện Dolphin:** 3 chế độ xem (Biểu tượng, Thu gọn, Chi tiết), zoom bằng <kbd>Ctrl</kbd>+cuộn chuột, breadcrumb, nhiều thẻ, chia đôi khung, giao diện flat sáng/tối với font Inter và bộ icon riêng.
 - **Panel Địa điểm:** thư mục người dùng, Thùng rác, ổ đĩa kèm thanh mức sử dụng, đánh dấu, mục Thẻ.
-- **Thao tác file:** cắt/sao chép/dán (dán qua lại với Dolphin, Nautilus), đổi tên tại chỗ, Thùng rác, hoàn tác, kéo-thả, tìm kiếm, lọc.
+- **Thao tác file:** cắt/sao chép/dán (dán qua lại với Dolphin, Nautilus), đổi tên tại chỗ, Thùng rác, hoàn tác, kéo-thả (cả sang ứng dụng khác: trình duyệt, Telegram, VS Code… trên X11), tìm kiếm, lọc.
 - **Git:** biểu tượng trạng thái trên file, nhánh ở thanh trạng thái, commit/push/pull/diff/log ngay trong menu chuột phải.
 - **Nén / giải nén:** ZIP, TAR.GZ, TAR.XZ, TAR.ZST, 7Z.
 - **Gán thẻ:** dùng chung thẻ với Dolphin.

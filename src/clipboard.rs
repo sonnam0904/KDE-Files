@@ -33,7 +33,7 @@ pub fn available() -> bool {
     std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
 }
 
-fn file_uri(p: &Path) -> String {
+pub fn file_uri(p: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let mut out = String::from("file://");
     for &b in p.as_os_str().as_bytes() {

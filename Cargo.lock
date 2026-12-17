@@ -2929,6 +2929,7 @@ dependencies = [
  "libc",
  "notify",
  "rayon",
+ "resvg",
  "smallvec",
  "tar",
  "unicode-segmentation",

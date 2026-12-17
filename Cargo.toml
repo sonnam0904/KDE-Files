@@ -37,6 +37,8 @@ x11rb = { version = "0.13", default-features = false }
 # Dịch vụ D-Bus org.freedesktop.FileManager1 ("Mở thư mục chứa" của Firefox/Chrome/VS Code…).
 # Cùng bản gpui đã kéo theo (qua oo7/ashpd) → không biên dịch thêm.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# Vẽ icon file thành ảnh cho hình kéo-thả bên ngoài cửa sổ (cùng bản gpui đã dùng → không biên dịch thêm).
+resvg = { version = "0.45", default-features = false }
 
 # xattr 0.2.3 (kéo vào bởi gpui → zed-async-tar) build lỗi trên Linux vì
 # dùng libc::ENOATTR (không tồn tại trên Linux). Vá tại chỗ.
