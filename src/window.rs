@@ -42,6 +42,46 @@ actions!(
 );
 
 /// Mở một cửa sổ chính mới tại `start`.
+/// Thả file kéo từ cửa sổ `src` vào cửa sổ KDE Files khác (cùng tiến trình): hiện menu Di chuyển /
+/// Sao chép / Liên kết vào thư mục của khung đang hoạt động trong cửa sổ đó.
+#[cfg(target_os = "linux")]
+fn drop_into_other_window(src: gpui::AnyWindowHandle, paths: Vec<PathBuf>, at: crate::xdnd::OwnTarget, cx: &mut App) {
+    let others: Vec<gpui::WindowHandle<MainWindow>> = cx
+        .windows()
+        .into_iter()
+        .filter(|h| h.window_id() != src.window_id())
+        .filter_map(|h| h.downcast::<MainWindow>())
+        .collect();
+    // Nhiều cửa sổ: chọn cửa sổ có cỡ khớp với cửa sổ X dưới chuột.
+    let pick = if others.len() <= 1 {
+        others.first().copied()
+    } else {
+        others
+            .iter()
+            .copied()
+            .find(|h| {
+                h.update(cx, |_, window, _| {
+                    let s = window.scale_factor();
+                    let v = window.viewport_size();
+                    (f32::from(v.width) * s - at.width as f32).abs() <= 2. && (f32::from(v.height) * s - at.height as f32).abs() <= 2.
+                })
+                .unwrap_or(false)
+            })
+            .or(others.first().copied())
+    };
+    let Some(h) = pick else { return };
+    let _ = h.update(cx, |this, window, cx| {
+        window.activate_window();
+        let s = window.scale_factor();
+        let position = gpui::point(px(at.x / s), px(at.y / s));
+        let dest = this.pane().read(cx).path.clone();
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| *p != dest && p.parent() != Some(dest.as_path())).collect();
+        if !paths.is_empty() {
+            this.drop_files(paths, dest, position, window, cx);
+        }
+    });
+}
+
 pub fn open_main_window(start: PathBuf, select: Vec<PathBuf>, cx: &mut App) {
     let (w, h) = {
         let s = cx.global::<Settings>();
@@ -3038,6 +3078,14 @@ impl Render for MainWindow {
             .id("root")
             .key_context("FileManager")
             .track_focus(&self.focus)
+            // Thả vào cửa sổ khác (ứng dụng khác / cửa sổ KDE Files khác): huỷ thả nội bộ trước khi
+            // các vùng nhận thả xử lý (pha capture chạy trước pha bubble của on_drop).
+            .capture_any_mouse_up(|_, _window, _cx| {
+                #[cfg(target_os = "linux")]
+                if crate::xdnd::released_elsewhere() {
+                    _cx.stop_active_drag(_window);
+                }
+            })
             .relative()
             .flex()
             .flex_col()
@@ -3049,7 +3097,21 @@ impl Render for MainWindow {
             .child({
                 let (focus, this) = (self.focus.clone(), cx.entity());
                 canvas(|_, _, _| {}, move |bounds, _, window, cx| {
-                    window.handle_input(&focus, ElementInputHandler::new(bounds, this), cx)
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, this), cx);
+                    // Kéo file thả sang cửa sổ KDE Files khác: cửa sổ nguồn giữ chuột (implicit grab)
+                    // nên nhận sự kiện nhả chuột, dù chuột đang ở ngoài nó → chuyển file sang cửa sổ kia.
+                    #[cfg(target_os = "linux")]
+                    window.on_mouse_event(|_: &gpui::MouseUpEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Capture {
+                            return;
+                        }
+                        if let Some((paths, at)) = crate::xdnd::take_own_drop() {
+                            crate::xdnd::debug(|| format!("thả sang cửa sổ KDE Files khác tại {at:?}: {} mục", paths.len()));
+                            cx.stop_active_drag(window);
+                            let src = window.window_handle();
+                            cx.defer(move |cx| drop_into_other_window(src, paths, at, cx));
+                        }
+                    });
                 })
                 .absolute()
                 .size_full()

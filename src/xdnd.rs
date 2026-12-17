@@ -12,6 +12,7 @@
 //! Chỉ chạy khi gpui dùng X11 (trên Wayland gpui giữ kết nối, không làm được từ ngoài).
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,42 @@ use x11rb::{CURRENT_TIME, NONE};
 
 /// Đang có phiên kéo ra ngoài (mỗi lúc chỉ một).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Chuột đang ở trên cửa sổ khác cửa sổ bắt đầu kéo (ứng dụng khác hoặc cửa sổ KDE Files khác).
+static OVER_OTHER: AtomicBool = AtomicBool::new(false);
+
+/// Đang kéo trên một cửa sổ KDE Files khác (cùng tiến trình): vị trí chuột trong cửa sổ đó (px vật
+/// lý) và cỡ cửa sổ — để tìm đúng cửa sổ gpui. Không dùng XDND cho trường hợp này vì hai cửa sổ chung
+/// một trạng thái kéo của gpui: cửa sổ nguồn nhận nhả chuột trước và xoá nó trước khi XdndDrop tới.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnTarget {
+    pub x: f32,
+    pub y: f32,
+    pub width: u16,
+    pub height: u16,
+}
+
+static OWN_HOVER: Mutex<Option<OwnTarget>> = Mutex::new(None);
+static PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Lúc nhả chuột: nếu đang ở trên cửa sổ KDE Files khác → (các file đang kéo, vị trí thả).
+pub fn take_own_drop() -> Option<(Vec<PathBuf>, OwnTarget)> {
+    let t = OWN_HOVER.lock().ok()?.take()?;
+    Some((PATHS.lock().ok()?.clone(), t))
+}
+
+/// Log chẩn đoán khi đặt biến môi trường `KDE_FILES_DEBUG_DND=1`.
+pub fn debug(msg: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("KDE_FILES_DEBUG_DND").is_some()) {
+        eprintln!("[dnd] {}", msg());
+    }
+}
+
+/// Nhả chuột lúc này là thả vào cửa sổ khác → cửa sổ nguồn không được tự xử lý thả (gpui vẫn nhận
+/// sự kiện nhả chuột do implicit grab, và nếu cửa sổ đích đè lên nó thì sẽ thả nhầm vào nó).
+pub fn released_elsewhere() -> bool {
+    OVER_OTHER.load(Ordering::Acquire)
+}
 
 const XDND_VERSION: u32 = 5;
 const TICK: Duration = Duration::from_millis(12);
@@ -38,9 +75,16 @@ pub fn start(paths: Vec<PathBuf>, icon: String) {
     if paths.is_empty() || gpui::guess_compositor() != "X11" || ACTIVE.swap(true, Ordering::AcqRel) {
         return;
     }
+    if let Ok(mut p) = PATHS.lock() {
+        *p = paths.clone();
+    }
     let spawned = std::thread::Builder::new().name("kde-files-xdnd".into()).spawn(move || {
         if let Err(e) = run(&paths, &icon) {
             eprintln!("kde-files: kéo thả ra ngoài lỗi: {e}");
+        }
+        OVER_OTHER.store(false, Ordering::Release);
+        if let Ok(mut h) = OWN_HOVER.lock() {
+            *h = None;
         }
         ACTIVE.store(false, Ordering::Release);
     });
@@ -101,8 +145,8 @@ impl Atoms {
 /// Thứ nằm dưới chuột.
 #[derive(Clone, Copy, PartialEq)]
 enum Hover {
-    /// Cửa sổ của chính KDE Files (gpui tự xử lý kéo-thả và tự vẽ hình kéo).
-    Own,
+    /// Cửa sổ của chính tiến trình này (cửa sổ nguồn thì gpui tự xử lý; cửa sổ khác thì gửi XDND).
+    Own(Target),
     Foreign(Target),
     Nothing,
 }
@@ -162,6 +206,7 @@ fn run(paths: &[PathBuf], icon: &str) -> Result<(), Box<dyn std::error::Error>> 
         src,
         atoms,
     };
+    debug(|| format!("bắt đầu kéo {} mục", paths.len()));
     s.time = s.server_time()?;
     s.conn.set_selection_owner(s.src, s.atoms.selection, s.time)?;
     let types = [s.atoms.uri_list, s.atoms.utf8, s.atoms.text_plain];
@@ -216,19 +261,28 @@ impl Session {
             if child == NONE {
                 return Hover::Nothing;
             }
-            if let Some(version) = self.prop32(child, self.atoms.aware, AtomEnum::ATOM) {
-                if self.prop32(child, self.atoms.wm_pid, AtomEnum::CARDINAL) == Some(self.pid) {
-                    return Hover::Own;
-                }
+            // Kiểu ANY: gpui ghi XdndAware với kiểu "XA_ATOM" (atom tự intern) thay vì ATOM chuẩn.
+            if let Some(version) = self.prop32(child, self.atoms.aware, AtomEnum::ANY) {
                 if version < 3 {
                     return Hover::Nothing;
                 }
                 let send_to = self.prop32(child, self.atoms.proxy, AtomEnum::WINDOW).unwrap_or(child);
-                return Hover::Foreign(Target { window: child, send_to, version: version.min(XDND_VERSION) });
+                let t = Target { window: child, send_to, version: version.min(XDND_VERSION) };
+                if self.prop32(child, self.atoms.wm_pid, AtomEnum::CARDINAL) == Some(self.pid) {
+                    return Hover::Own(t);
+                }
+                return Hover::Foreign(t);
             }
             w = child;
         }
         Hover::Nothing
+    }
+
+    /// Vị trí chuột trong cửa sổ `w` của mình và cỡ cửa sổ.
+    fn own_target(&self, w: Window, x: i16, y: i16) -> Option<OwnTarget> {
+        let tr = self.conn.translate_coordinates(self.root, w, x, y).ok()?.reply().ok()?;
+        let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
+        Some(OwnTarget { x: tr.dst_x as f32, y: tr.dst_y as f32, width: g.width, height: g.height })
     }
 
     fn enter(&self, t: Target) -> Result<(), Box<dyn std::error::Error>> {
@@ -292,6 +346,9 @@ impl Session {
 
     fn track(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let mut current: Option<Target> = None;
+        // Cửa sổ bắt đầu kéo = cửa sổ của mình đầu tiên thấy dưới chuột.
+        let mut source: Option<Window> = None;
+        let mut last_hover = Hover::Nothing;
         let mut last: (i16, i16) = (i16::MIN, i16::MIN);
         let mut last_sent = Instant::now();
         let started = Instant::now();
@@ -299,6 +356,9 @@ impl Session {
             self.pump()?;
             let p = self.conn.query_pointer(self.root)?.reply()?;
             let held = p.mask.contains(KeyButMask::BUTTON1);
+            if !held {
+                debug(|| format!("nút chuột không còn giữ sau {:?}, mask={:?}", started.elapsed(), p.mask));
+            }
             if !held {
                 if let Some(img) = &mut self.image {
                     img.hide(&self.conn);
@@ -310,19 +370,44 @@ impl Session {
                 break;
             }
             let hover = self.hover();
-            // Ngoài cửa sổ KDE Files: tự vẽ hình kéo đi theo chuột (gpui chỉ vẽ trong cửa sổ của nó).
+            if hover != last_hover {
+                debug(|| format!("dưới chuột: {} tại ({}, {})", match hover {
+                    Hover::Own(t) => format!("cửa sổ mình {:#x}", t.window),
+                    Hover::Foreign(t) => format!("ứng dụng khác {:#x}", t.window),
+                    Hover::Nothing => "không có đích".into(),
+                }, p.root_x, p.root_y));
+                last_hover = hover;
+            }
+            if let Hover::Own(t) = hover {
+                source.get_or_insert(t.window);
+            }
+            // Trên cửa sổ nguồn: gpui lo. Cửa sổ KDE Files khác: thả như từ ứng dụng ngoài (XDND).
+            let in_source = matches!(hover, Hover::Own(t) if Some(t.window) == source);
+            OVER_OTHER.store(!in_source, Ordering::Release);
+            // Ngoài cửa sổ nguồn: tự vẽ hình kéo đi theo chuột (gpui chỉ vẽ trong cửa sổ của nó).
             if let Some(img) = &mut self.image {
-                if hover == Hover::Own {
+                if in_source {
                     img.hide(&self.conn);
                 } else {
                     img.show_at(&self.conn, p.root_x, p.root_y);
                 }
+            }
+            let own = match hover {
+                Hover::Own(t) if !in_source => self.own_target(t.window, p.root_x, p.root_y),
+                _ => None,
+            };
+            if let Ok(mut h) = OWN_HOVER.lock() {
+                if h.is_some() != own.is_some() {
+                    debug(|| format!("cửa sổ KDE Files khác dưới chuột: {own:?}"));
+                }
+                *h = own;
             }
             let t = match hover {
                 Hover::Foreign(t) => Some(t),
                 _ => None,
             };
             if t != current {
+                debug(|| format!("đích XDND: {:?} (nguồn {source:?})", t.map(|t| t.window)));
                 if let Some(old) = current {
                     self.leave(old)?;
                 }
@@ -344,6 +429,7 @@ impl Session {
             std::thread::sleep(TICK);
         }
 
+        debug(|| format!("nhả chuột; đích XDND {:?}, chấp nhận={}", current.map(|t| t.window), self.accepted));
         let Some(t) = current else { return Ok(()) };
         // Chờ thêm chút trạng thái chấp nhận cho vị trí cuối.
         let wait = Instant::now() + Duration::from_millis(200);
