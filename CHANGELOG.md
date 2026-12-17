@@ -1,3 +1,9 @@
+## [1.3.2](https://github.com/sonnam0904/KDE-Files/compare/v1.3.1...v1.3.2) (2026-12-17)
+
+### Bug Fixes
+
+* Support cross-window drag targets ([a458de2](https://github.com/sonnam0904/KDE-Files/commit/a458de28fd96fc8302a3aea07c8b0ea6523682e0))
+
 ## [1.3.1](https://github.com/sonnam0904/KDE-Files/compare/v1.3.0...v1.3.1) (2026-12-17)
 
 ### Bug Fixes

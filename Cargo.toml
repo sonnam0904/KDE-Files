@@ -1,6 +1,6 @@
 [package]
 name = "kde-files"
-version = "1.3.1"
+version = "1.3.2"
 edition = "2024"
 description = "Trình quản lý file phong cách KDE Dolphin, viết bằng Rust + GPUI"
 authors = ["sonnam0904"]
