@@ -46,6 +46,11 @@ pub struct OwnTarget {
 static OWN_HOVER: Mutex<Option<OwnTarget>> = Mutex::new(None);
 static PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// Đang kéo trên cửa sổ KDE Files khác? (không lấy ra — dùng khi chuột di chuyển).
+pub fn own_hover() -> Option<OwnTarget> {
+    *OWN_HOVER.lock().ok()?
+}
+
 /// Lúc nhả chuột: nếu đang ở trên cửa sổ KDE Files khác → (các file đang kéo, vị trí thả).
 pub fn take_own_drop() -> Option<(Vec<PathBuf>, OwnTarget)> {
     let t = OWN_HOVER.lock().ok()?.take()?;

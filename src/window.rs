@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, DragMoveEvent, ElementInputHandler, Entity, EntityInputHandler,
+    AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context, DragMoveEvent, ElementInputHandler, Entity, EntityInputHandler,
     ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point,
     Render, SharedString, Subscription, Task, UTF16Selection, Window, actions, anchored, canvas, deferred, div, img,
     prelude::*, px,
@@ -42,43 +42,70 @@ actions!(
 );
 
 /// Mở một cửa sổ chính mới tại `start`.
-/// Thả file kéo từ cửa sổ `src` vào cửa sổ KDE Files khác (cùng tiến trình): hiện menu Di chuyển /
-/// Sao chép / Liên kết vào thư mục của khung đang hoạt động trong cửa sổ đó.
+/// Cửa sổ KDE Files khác (không phải `src`) đang nằm dưới chuột khi kéo. Nhiều cửa sổ thì chọn
+/// cửa sổ có cỡ khớp với cửa sổ X dưới chuột.
 #[cfg(target_os = "linux")]
-fn drop_into_other_window(src: gpui::AnyWindowHandle, paths: Vec<PathBuf>, at: crate::xdnd::OwnTarget, cx: &mut App) {
+fn other_window_at(src: gpui::AnyWindowHandle, at: crate::xdnd::OwnTarget, cx: &mut App) -> Option<gpui::WindowHandle<MainWindow>> {
     let others: Vec<gpui::WindowHandle<MainWindow>> = cx
         .windows()
         .into_iter()
         .filter(|h| h.window_id() != src.window_id())
         .filter_map(|h| h.downcast::<MainWindow>())
         .collect();
-    // Nhiều cửa sổ: chọn cửa sổ có cỡ khớp với cửa sổ X dưới chuột.
-    let pick = if others.len() <= 1 {
-        others.first().copied()
-    } else {
-        others
-            .iter()
-            .copied()
-            .find(|h| {
-                h.update(cx, |_, window, _| {
-                    let s = window.scale_factor();
-                    let v = window.viewport_size();
-                    (f32::from(v.width) * s - at.width as f32).abs() <= 2. && (f32::from(v.height) * s - at.height as f32).abs() <= 2.
-                })
-                .unwrap_or(false)
+    if others.len() <= 1 {
+        return others.first().copied();
+    }
+    others
+        .iter()
+        .copied()
+        .find(|h| {
+            h.update(cx, |_, window, _| {
+                let s = window.scale_factor();
+                let v = window.viewport_size();
+                (f32::from(v.width) * s - at.width as f32).abs() <= 2. && (f32::from(v.height) * s - at.height as f32).abs() <= 2.
             })
-            .or(others.first().copied())
-    };
-    let Some(h) = pick else { return };
+            .unwrap_or(false)
+        })
+        .or(others.first().copied())
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// Cửa sổ đang được "giả" chuột kéo qua (để xoá tô sáng khi chuột rời đi).
+    static DRAG_PEER: std::cell::Cell<Option<gpui::AnyWindowHandle>> = const { std::cell::Cell::new(None) };
+}
+
+/// Kéo từ cửa sổ `src` qua cửa sổ KDE Files khác: gpui chỉ gửi sự kiện chuột cho cửa sổ nguồn (đang
+/// giữ chuột), nên cửa sổ dưới chuột được báo vị trí để tự tô sáng thư mục đích.
+#[cfg(target_os = "linux")]
+fn forward_drag_move(src: gpui::AnyWindowHandle, cx: &mut App) {
+    let target = crate::xdnd::own_hover().and_then(|at| Some((other_window_at(src, at, cx)?, at)));
+    let prev = DRAG_PEER.with(|p| p.get());
+    // Rời cửa sổ cũ: bỏ tô sáng.
+    if let Some(prev) = prev.filter(|p| target.is_none_or(|(h, _)| AnyWindowHandle::from(h) != *p)) {
+        if let Some(h) = prev.downcast::<MainWindow>() {
+            let _ = h.update(cx, |this, _, cx| this.external_drag_over(None, cx));
+        }
+    }
+    DRAG_PEER.with(|p| p.set(target.map(|(h, _)| h.into())));
+    if let Some((h, at)) = target {
+        let _ = h.update(cx, |this, window, cx| {
+            let s = window.scale_factor();
+            this.external_drag_over(Some(gpui::point(px(at.x / s), px(at.y / s))), cx);
+        });
+    }
+}
+
+/// Nhả chuột trên cửa sổ KDE Files khác: thả vào thư mục dưới chuột (hoặc thư mục đang mở của khung
+/// dưới chuột) trong cửa sổ đó — hiện menu Di chuyển / Sao chép / Liên kết.
+#[cfg(target_os = "linux")]
+fn drop_into_other_window(src: gpui::AnyWindowHandle, paths: Vec<PathBuf>, at: crate::xdnd::OwnTarget, cx: &mut App) {
+    DRAG_PEER.with(|p| p.set(None));
+    let Some(h) = other_window_at(src, at, cx) else { return };
     let _ = h.update(cx, |this, window, cx| {
         window.activate_window();
         let s = window.scale_factor();
-        let position = gpui::point(px(at.x / s), px(at.y / s));
-        let dest = this.pane().read(cx).path.clone();
-        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| *p != dest && p.parent() != Some(dest.as_path())).collect();
-        if !paths.is_empty() {
-            this.drop_files(paths, dest, position, window, cx);
-        }
+        this.external_drop(paths, gpui::point(px(at.x / s), px(at.y / s)), window, cx);
     });
 }
 
@@ -1429,6 +1456,39 @@ impl MainWindow {
                 pane.update(cx, |p, cx| p.reload(cx));
             });
         }));
+    }
+
+    /// Đang kéo file từ cửa sổ khác qua cửa sổ này (`None` = đã rời đi): tô sáng thư mục dưới chuột.
+    fn external_drag_over(&mut self, pos: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        for p in self.tab().panes.clone() {
+            p.update(cx, |p, cx| {
+                let e = pos.and_then(|pos| p.dir_at(pos));
+                p.set_ext_hover(e, cx);
+            });
+        }
+    }
+
+    /// Thả file kéo từ cửa sổ khác tại `pos`: vào thư mục dưới chuột, nếu không thì vào thư mục đang
+    /// mở của khung dưới chuột (hoặc khung đang hoạt động).
+    fn external_drop(&mut self, paths: Vec<PathBuf>, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.external_drag_over(None, cx);
+        let mut dest = None;
+        for p in self.tab().panes.clone() {
+            let p = p.read(cx);
+            if let Some(e) = p.dir_at(pos) {
+                dest = p.entries.get(e as usize).map(|e| e.path.clone());
+                break;
+            }
+            if p.list_contains(pos) {
+                dest = Some(p.path.clone());
+                break;
+            }
+        }
+        let dest = dest.unwrap_or_else(|| self.pane().read(cx).path.clone());
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| *p != dest && p.parent() != Some(dest.as_path())).collect();
+        if !paths.is_empty() {
+            self.drop_files(paths, dest, pos, window, cx);
+        }
     }
 
     fn drop_files(&mut self, paths: Vec<PathBuf>, dest: PathBuf, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -3110,6 +3170,13 @@ impl Render for MainWindow {
                             cx.stop_active_drag(window);
                             let src = window.window_handle();
                             cx.defer(move |cx| drop_into_other_window(src, paths, at, cx));
+                        }
+                    });
+                    #[cfg(target_os = "linux")]
+                    window.on_mouse_event(|_: &gpui::MouseMoveEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Capture && cx.has_active_drag() {
+                            let src = window.window_handle();
+                            cx.defer(move |cx| forward_drag_move(src, cx));
                         }
                     });
                 })

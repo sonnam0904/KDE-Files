@@ -41,10 +41,16 @@ pub struct DraggedFiles {
 pub struct DragPreview {
     icon: SharedString,
     label: SharedString,
+    /// Cửa sổ bắt đầu kéo. Trạng thái kéo của gpui dùng chung mọi cửa sổ nên cửa sổ khác cũng vẽ hình
+    /// kéo (đứng yên ở vị trí chuột cũ của nó) — chỉ vẽ trong cửa sổ nguồn.
+    src: gpui::WindowId,
 }
 
 impl Render for DragPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.window_handle().window_id() != self.src {
+            return div().into_any_element();
+        }
         let th = theme(cx);
         div()
             .flex()
@@ -61,6 +67,7 @@ impl Render for DragPreview {
             .opacity(0.9)
             .child(ui::icon(self.icon.clone(), 32.))
             .child(self.label.clone())
+            .into_any_element()
     }
 }
 
@@ -200,6 +207,12 @@ pub struct Pane {
     git_task: Option<Task<()>>,
     /// Hiển thị thanh địa chỉ bên trong pane (khi chia đôi).
     pub embedded_nav: bool,
+    /// Vị trí (toạ độ cửa sổ) của các thư mục đang hiển thị, ghi lại mỗi khung hình — để tìm thư mục
+    /// dưới chuột khi kéo từ cửa sổ KDE Files khác sang (cửa sổ này không nhận sự kiện chuột lúc đó).
+    dir_bounds: std::rc::Rc<std::cell::RefCell<Vec<(u32, gpui::Bounds<Pixels>)>>>,
+    list_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<Pixels>>>,
+    /// Thư mục đang được kéo qua từ cửa sổ khác (tô sáng như kéo-thả nội bộ).
+    ext_hover: Option<u32>,
     pub is_active: bool,
     focus: FocusHandle,
 }
@@ -256,6 +269,9 @@ impl Pane {
             git_task: None,
             tag_view: None,
             embedded_nav: false,
+            dir_bounds: Default::default(),
+            list_bounds: Default::default(),
+            ext_hover: None,
             is_active: true,
             focus: cx.focus_handle(),
         };
@@ -624,6 +640,27 @@ impl Pane {
             sort_key: self.sort_key,
             sort_desc: self.sort_desc,
             folders_first: self.folders_first,
+        }
+    }
+
+    /// Thư mục (chỉ số mục) dưới điểm `pos` (toạ độ cửa sổ), theo khung hình vừa vẽ.
+    pub fn dir_at(&self, pos: Point<Pixels>) -> Option<u32> {
+        if !self.list_bounds.get().contains(&pos) {
+            return None;
+        }
+        self.dir_bounds.borrow().iter().find(|(_, b)| b.contains(&pos)).map(|(e, _)| *e)
+    }
+
+    /// Điểm `pos` nằm trong vùng danh sách file?
+    pub fn list_contains(&self, pos: Point<Pixels>) -> bool {
+        self.list_bounds.get().contains(&pos)
+    }
+
+    /// Tô sáng thư mục đang được kéo qua từ cửa sổ khác.
+    pub fn set_ext_hover(&mut self, entry: Option<u32>, cx: &mut Context<Self>) {
+        if self.ext_hover != entry {
+            self.ext_hover = entry;
+            cx.notify();
         }
     }
 
@@ -1499,11 +1536,12 @@ impl Pane {
                     cx.notify();
                 }
             }))
-            .on_drag(payload, |d, _, _, cx| {
+            .on_drag(payload, |d, _, window, cx| {
                 // Kéo ra ngoài cửa sổ → thả được vào ứng dụng khác (XDND, X11).
                 #[cfg(target_os = "linux")]
                 crate::xdnd::start(d.paths.clone(), d.icon.to_string());
-                cx.new(|_| DragPreview { icon: d.icon.clone(), label: d.label.clone() })
+                let src = window.window_handle().window_id();
+                cx.new(|_| DragPreview { icon: d.icon.clone(), label: d.label.clone(), src })
             });
         if selected {
             d = d.bg(th.sel_bg);
@@ -1516,6 +1554,15 @@ impl Pane {
         }
         if is_dir {
             let (sb, sbo) = (th.sel_bg, th.accent);
+            if self.ext_hover == Some(entry) {
+                d = d.bg(sb).border_color(sbo);
+            }
+            let rec = self.dir_bounds.clone();
+            d = d.relative().child(
+                canvas(move |b, _, _| rec.borrow_mut().push((entry, b)), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            );
             d = d
                 .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(sb).border_color(sbo))
                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(sb).border_color(sbo))
@@ -1526,6 +1573,19 @@ impl Pane {
                 .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
                     cx.stop_propagation();
                     this.handle_drop(d.paths().to_vec(), dest2.clone(), window, cx);
+                }));
+        } else if self.search.is_none() && self.tag_view.is_none() {
+            // Thả lên một file = thả vào thư mục đang mở (hàng file che nền danh sách; thư mục kín
+            // file thì không còn chỗ trống để thả).
+            let (here, here2) = (self.path.clone(), self.path.clone());
+            d = d
+                .on_drop(cx.listener(move |this, d: &DraggedFiles, window, cx| {
+                    cx.stop_propagation();
+                    this.handle_drop(d.paths.clone(), here.clone(), window, cx);
+                }))
+                .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    this.handle_drop(d.paths().to_vec(), here2.clone(), window, cx);
                 }));
         }
         d
@@ -1733,6 +1793,7 @@ impl Pane {
 
     fn render_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = theme(cx).clone();
+        self.dir_bounds.borrow_mut().clear();
         let mode = self.view_mode;
         let w = f32::from(self.viewport_w).max(100.);
         let (count, cols, cell_w, cell_h) = match mode {
@@ -1771,8 +1832,10 @@ impl Pane {
         let this = cx.entity();
         // Đo bề rộng vùng xem để tính số cột của lưới.
         let this2 = this.clone();
+        let list_bounds = self.list_bounds.clone();
         let measure = canvas(
             move |bounds, _window, cx| {
+                list_bounds.set(bounds);
                 this.update(cx, |p, cx| {
                     if (p.viewport_w - bounds.size.width).abs() > px(0.5) {
                         p.viewport_w = bounds.size.width;
