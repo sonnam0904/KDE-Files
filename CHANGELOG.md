@@ -1,3 +1,9 @@
+## [1.3.1](https://github.com/sonnam0904/KDE-Files/compare/v1.3.0...v1.3.1) (2026-12-17)
+
+### Bug Fixes
+
+* Support drag-and-drop between app windows on X11 ([2404624](https://github.com/sonnam0904/KDE-Files/commit/2404624af410d311bad8abed42ff15824c48582f))
+
 ## [1.3.0](https://github.com/sonnam0904/KDE-Files/compare/v1.2.0...v1.3.0) (2026-12-17)
 
 ### Features
