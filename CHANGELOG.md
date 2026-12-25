@@ -1,3 +1,9 @@
+## [1.4.0](https://github.com/sonnam0904/KDE-Files/compare/v1.3.2...v1.4.0) (2026-12-25)
+
+### Features
+
+* Add git clone, batch rename, quick look, redo, permissions, disk usage, server connect, content search and auto-update ([c79b780](https://github.com/sonnam0904/KDE-Files/commit/c79b7806fe149ace557ff1ef231759749a89daf0))
+
 ## [1.3.2](https://github.com/sonnam0904/KDE-Files/compare/v1.3.1...v1.3.2) (2026-12-17)
 
 ### Bug Fixes
