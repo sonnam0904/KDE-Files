@@ -15,7 +15,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     text_input,
-    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy, Confirm, Cancel, SelectHome, SelectEnd]
+    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy, Confirm, Cancel, SelectHome, SelectEnd, NextField]
 );
 
 /// Đăng ký phím tắt cho ô nhập liệu. Gọi 1 lần lúc khởi động app.
@@ -39,6 +39,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", Cut, Some("TextInput")),
         KeyBinding::new("enter", Confirm, Some("TextInput")),
         KeyBinding::new("escape", Cancel, Some("TextInput")),
+        KeyBinding::new("tab", NextField, Some("TextInput")),
         KeyBinding::new("shift-home", SelectHome, Some("TextInput")),
         KeyBinding::new("shift-end", SelectEnd, Some("TextInput")),
     ]);
@@ -56,12 +57,16 @@ pub struct TextInput {
     is_selecting: bool,
     /// Vẽ khung viền + nền (false khi nhúng trong thanh địa chỉ).
     pub framed: bool,
+    /// Ô mật khẩu: hiện dấu * thay cho chữ.
+    pub masked: bool,
 }
 
 pub enum InputEvent {
     Changed,
     Confirm,
     Cancel,
+    /// Phím Tab: chuyển sang ô kế tiếp (nếu hộp thoại có nhiều ô).
+    Tab,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -79,6 +84,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             framed: true,
+            masked: false,
         }
     }
 
@@ -103,6 +109,19 @@ impl TextInput {
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Cancel);
+    }
+
+    fn next_field(&mut self, _: &NextField, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputEvent::Tab);
+    }
+
+    /// Vị trí byte trong nội dung → vị trí trong chuỗi hiển thị (ô mật khẩu: mỗi ký tự là một `*`).
+    fn to_display(&self, offset: usize) -> usize {
+        if self.masked { self.content[..offset.min(self.content.len())].chars().count() } else { offset }
+    }
+
+    fn from_display(&self, index: usize) -> usize {
+        if self.masked { self.content.char_indices().nth(index).map(|(i, _)| i).unwrap_or(self.content.len()) } else { index }
     }
 
     fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
@@ -238,7 +257,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        self.from_display(line.closest_index_for_x(position.x - bounds.left()))
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -475,9 +494,11 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.content.clone();
-        let selected_range = input.selected_range.clone();
-        let cursor = input.cursor_offset();
+        let content: SharedString =
+            if input.masked { "*".repeat(input.content.chars().count()).into() } else { input.content.clone() };
+        let selected_range = input.to_display(input.selected_range.start)..input.to_display(input.selected_range.end);
+        let cursor = input.to_display(input.cursor_offset());
+        let marked = input.marked_range.as_ref().map(|r| input.to_display(r.start)..input.to_display(r.end));
         let style = window.text_style();
         let th = theme(cx);
         let accent = th.accent;
@@ -498,7 +519,7 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+        let runs = if let Some(marked_range) = marked.as_ref() {
             vec![
                 TextRun { len: marked_range.start, ..run.clone() },
                 TextRun {
@@ -618,6 +639,7 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::next_field))
             .on_action(cx.listener(Self::select_home))
             .on_action(cx.listener(Self::select_end))
             .w_full()

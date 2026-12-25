@@ -80,6 +80,10 @@ pub struct Settings {
     pub bookmarks: Vec<(String, PathBuf)>,
     /// Đóng cửa sổ cuối thì ẩn và giữ process chạy nền để lần mở sau nhanh hơn (Linux X11).
     pub keep_running: bool,
+    /// Tự hỏi GitHub xem có bản mới không (mỗi ngày một lần, lúc mở ứng dụng).
+    pub check_updates: bool,
+    /// Lần tự kiểm tra gần nhất (giây Unix).
+    pub last_update_check: i64,
 }
 
 impl Global for Settings {}
@@ -105,6 +109,8 @@ impl Default for Settings {
             info_width: 260.,
             bookmarks: Vec::new(),
             keep_running: false,
+            check_updates: true,
+            last_update_check: 0,
         }
     }
 }
@@ -148,6 +154,8 @@ impl Settings {
                 "places_width" => s.places_width = v.parse().unwrap_or(s.places_width),
                 "info_width" => s.info_width = v.parse().unwrap_or(s.info_width),
                 "keep_running" => s.keep_running = b,
+                "check_updates" => s.check_updates = b,
+                "last_update_check" => s.last_update_check = v.parse().unwrap_or(0),
                 "bookmark" => {
                     if let Some((label, p)) = v.split_once('\t') {
                         s.bookmarks.push((label.to_string(), PathBuf::from(p)));
@@ -184,6 +192,8 @@ impl Settings {
         kv("places_width", self.places_width.to_string());
         kv("info_width", self.info_width.to_string());
         kv("keep_running", self.keep_running.to_string());
+        kv("check_updates", self.check_updates.to_string());
+        kv("last_update_check", self.last_update_check.to_string());
         for (label, p) in &self.bookmarks {
             kv("bookmark", format!("{label}\t{}", p.display()));
         }

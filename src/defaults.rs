@@ -50,6 +50,24 @@ fn mimeapps_files() -> Vec<PathBuf> {
 
 // ───────────────────────── mimeapps.list ─────────────────────────
 
+/// Đặt ứng dụng mặc định cho một loại MIME: ghi `mimeapps.list` của người dùng, và cả
+/// `<desktop>-mimeapps.list` nếu file đó đang có khoá này (vì nó được ưu tiên hơn).
+pub fn set_default_app(mime: &str, desktop_id: &str) -> Result<(), String> {
+    let files = mimeapps_files();
+    let last = files.len().saturating_sub(1);
+    for (i, f) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(f).unwrap_or_default();
+        if i != last && ini_get(&text, mime).is_none() {
+            continue;
+        }
+        if let Some(dir) = f.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(f, ini_set(&text, mime, Some(desktop_id))).map_err(|e| format!("{}: {e}", f.display()))?;
+    }
+    Ok(())
+}
+
 /// Giá trị của `key` trong nhóm `[Default Applications]`.
 fn ini_get(text: &str, key: &str) -> Option<String> {
     let mut in_group = false;

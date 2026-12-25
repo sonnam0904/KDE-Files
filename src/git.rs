@@ -216,9 +216,171 @@ pub fn branches(root: &Path) -> Vec<(String, bool)> {
         .unwrap_or_default()
 }
 
+/// Tên thư mục mặc định khi clone `url` (như git: phần cuối của URL, bỏ ".git").
+pub fn clone_dir_name(url: &str) -> String {
+    let u = url.trim().trim_end_matches('/');
+    let u = u.strip_suffix(".git").unwrap_or(u).trim_end_matches('/');
+    let name = u.rsplit(['/', ':']).next().unwrap_or("").trim();
+    if name.is_empty() || name == "." || name == ".." { "repo".into() } else { name.to_string() }
+}
+
+/// Chuỗi trông giống địa chỉ kho git (để điền sẵn từ clipboard).
+pub fn looks_like_url(s: &str) -> bool {
+    let s = s.trim();
+    !s.contains(char::is_whitespace)
+        && (["https://", "http://", "ssh://", "git://", "file://"].iter().any(|p| s.starts_with(p))
+            || (s.starts_with("git@") && s.contains(':')))
+}
+
+/// Đọc phần trăm từ dòng tiến độ của git ("Receiving objects:  45% (1/2)").
+fn clone_percent(line: &str) -> Option<u64> {
+    let pct = |l: &str| -> Option<u64> {
+        let i = l.find('%')?;
+        let digits: String = l[..i].chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+        digits.chars().rev().collect::<String>().parse().ok()
+    };
+    // Nhận dữ liệu chiếm phần lớn thời gian: 0–80%; giải delta 80–95%; checkout 95–100%.
+    if line.contains("Receiving objects") {
+        pct(line).map(|p| p * 80 / 100)
+    } else if line.contains("Resolving deltas") {
+        pct(line).map(|p| 80 + p * 15 / 100)
+    } else if line.contains("Updating files") || line.contains("Checking out files") {
+        pct(line).map(|p| 95 + p * 5 / 100)
+    } else {
+        None
+    }
+}
+
+/// `git clone url` vào thư mục mới trong `dir`; cập nhật tiến độ, huỷ được. Trả về thư mục đã tạo.
+pub fn clone(
+    dir: &Path,
+    url: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    prog: &crate::ops::Progress,
+) -> Result<PathBuf, String> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('-') {
+        return Err("Địa chỉ kho không hợp lệ".into());
+    }
+    let dest = crate::ops::unique_name(dir, &clone_dir_name(url));
+    prog.total_bytes.store(100, Ordering::Relaxed);
+    let mut cmd = git(dir);
+    cmd.args(["clone", "--progress", "--"])
+        .arg(url)
+        .arg(&dest)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    // Nhóm tiến trình riêng để khi huỷ diệt được cả ssh / git-remote-https / index-pack.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Không chạy được git: {e}"))?;
+    let mut stderr = child.stderr.take().ok_or("Không đọc được đầu ra của git")?;
+    // Luồng đọc stderr: tiến độ ngắt bằng '\r', thông báo lỗi ngắt bằng '\n'.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut line = Vec::new();
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\r' || b == b'\n' {
+                    if !line.is_empty() {
+                        let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
+                        line.clear();
+                    }
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+        if !line.is_empty() {
+            let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
+        }
+    });
+    let mut messages: Vec<String> = Vec::new();
+    let take = |l: String, messages: &mut Vec<String>| {
+        if let Some(p) = clone_percent(&l) {
+            prog.done_bytes.fetch_max(p.min(100), Ordering::Relaxed);
+        } else if !l.contains('%') {
+            messages.push(l);
+        }
+    };
+    let status = loop {
+        while let Ok(l) = rx.try_recv() {
+            take(l, &mut messages);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            // Không chờ luồng đọc: nó tự kết thúc khi mọi tiến trình con đóng stderr.
+            drop(reader);
+            // Tiến trình con có thể còn ghi thêm trong tích tắc sau khi bị diệt → thử xoá vài lần.
+            for _ in 0..5 {
+                if std::fs::remove_dir_all(&dest).is_ok() || !dest.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            return Err(crate::copier::CANCELLED.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(80)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let _ = reader.join();
+    while let Ok(l) = rx.try_recv() {
+        take(l, &mut messages);
+    }
+    if status.success() {
+        Ok(dest)
+    } else {
+        let _ = std::fs::remove_dir_all(&dest);
+        let msg: Vec<String> = messages.into_iter().filter(|l| !l.starts_with("Cloning into")).collect();
+        let msg = msg.join("\n");
+        Err(if msg.trim().is_empty() {
+            "git clone thất bại".into()
+        } else if msg.contains("terminal prompts disabled") || msg.contains("Permission denied") || msg.contains("Authentication failed") {
+            format!("{msg}\n\nKho này cần đăng nhập. Hãy dùng địa chỉ SSH (đã nạp khoá vào ssh-agent) hoặc cấu hình git credential helper.")
+        } else {
+            msg
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chạy tay: huỷ clone tới máy chủ không phản hồi phải trả về ngay, không chờ ssh hết giờ.
+    #[test]
+    #[ignore]
+    fn clone_cancel_returns_quickly() {
+        let d = std::env::temp_dir().join(format!("kdefiles-clone-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            c2.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let t = std::time::Instant::now();
+        let r = clone(&d, "ssh://git@10.255.255.1/x.git", &cancel, &crate::ops::Progress::default());
+        assert_eq!(r.unwrap_err(), crate::copier::CANCELLED);
+        assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn branch_header() {
@@ -318,6 +480,61 @@ mod op_tests {
         assert_eq!(status(&d).unwrap().by_name["thư mục"], Status::Untracked);
         // Push không có remote → lỗi trả về, không treo
         assert!(g(&["push"]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn names_and_urls() {
+        assert_eq!(clone_dir_name("https://github.com/a/b.git"), "b");
+        assert_eq!(clone_dir_name("git@github.com:a/kde-files.git/"), "kde-files");
+        assert_eq!(clone_dir_name("git@host:repo"), "repo");
+        assert_eq!(clone_dir_name(""), "repo");
+        assert!(looks_like_url("git@github.com:a/b.git"));
+        assert!(looks_like_url(" https://x/y "));
+        assert!(!looks_like_url("xin chào https://x"));
+        assert!(!looks_like_url("ghi chú"));
+        assert_eq!(clone_percent("Receiving objects:  50% (1/2), 1 MiB"), Some(40));
+        assert_eq!(clone_percent("Resolving deltas: 100% (3/3), done."), Some(95));
+        assert_eq!(clone_percent("fatal: lỗi"), None);
+    }
+
+    #[test]
+    fn clone_local_repo() {
+        if !available() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("kdefiles-clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let src = d.join("nguồn");
+        std::fs::create_dir_all(&src).unwrap();
+        let g = |args: &[&str]| run(&src, args).unwrap();
+        g(&["init", "-q", "-b", "main"]);
+        g(&["config", "user.email", "t@t"]);
+        g(&["config", "user.name", "t"]);
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-qm", "init"]);
+        let out = d.join("đích");
+        std::fs::create_dir_all(&out).unwrap();
+        let url = format!("file://{}", src.display());
+        let prog = crate::ops::Progress::default();
+        let cancel = AtomicBool::new(false);
+        let got = clone(&out, &url, &cancel, &prog).unwrap();
+        assert_eq!(got, out.join("nguồn"));
+        assert_eq!(std::fs::read_to_string(got.join("a.txt")).unwrap(), "a");
+        // Clone lần hai không đè: thư mục mới có hậu tố.
+        assert_eq!(clone(&out, &url, &cancel, &prog).unwrap(), out.join("nguồn (1)"));
+        // Địa chỉ sai → lỗi, không để lại thư mục rác.
+        let bad = format!("file://{}", d.join("không-có").display());
+        assert!(clone(&out, &bad, &cancel, &prog).is_err());
+        assert!(!out.join("không-có").exists());
+        assert!(clone(&out, "--upload-pack=x", &cancel, &prog).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

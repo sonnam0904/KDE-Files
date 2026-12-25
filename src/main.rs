@@ -25,9 +25,14 @@ mod fsmodel;
 mod git;
 mod icons;
 mod mime;
+#[cfg(target_os = "linux")]
+mod net;
 mod ops;
+mod perms;
 mod pane;
 mod places;
+mod rename;
+mod search;
 mod settings;
 mod share;
 mod single;
@@ -37,6 +42,7 @@ mod text_input;
 mod theme;
 mod thumbs;
 mod ui;
+mod update;
 mod window;
 #[cfg(target_os = "linux")]
 mod xdnd;
@@ -49,6 +55,9 @@ fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let quit = args.iter().any(|a| a == "--quit");
     let daemon = args.iter().any(|a| a == "--daemon");
+    if args.iter().any(|a| a == "--check-update") {
+        std::process::exit(update::cli_check());
+    }
     let set_default = args.iter().any(|a| a == "--set-default");
     if set_default || args.iter().any(|a| a == "--unset-default") {
         std::process::exit(run_default_command(set_default));

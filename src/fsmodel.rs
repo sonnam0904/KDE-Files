@@ -143,7 +143,11 @@ pub fn format_full_date(secs: i64) -> String {
     Local
         .timestamp_opt(secs, 0)
         .single()
-        .map(|d| d.format("%A, %d/%m/%Y %H:%M:%S").to_string())
+        .map(|d| {
+            use chrono::Datelike;
+            const DAYS: [&str; 7] = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"];
+            format!("{}, {}", DAYS[d.weekday().num_days_from_monday() as usize], d.format("%d/%m/%Y %H:%M:%S"))
+        })
         .unwrap_or_default()
 }
 

@@ -27,6 +27,9 @@ use crate::theme::{FONT_FAMILY, FONT_SIZE, Theme, ThemeMode, theme};
 use crate::thumbs;
 use crate::ui;
 
+mod dialogs;
+use dialogs::{FormKind, FormState, QuickPreview, UsageState};
+
 actions!(
     file_manager,
     [
@@ -37,7 +40,7 @@ actions!(
         NewFolder, NewFile, OpenTerminal, Undo, Quit, Escape, Activate, MoveUp, MoveDown, MoveLeft,
         MoveRight, SelectUp, SelectDown, SelectLeft, SelectRight, PageUp, PageDown, SelectPageUp,
         SelectPageDown, First, Last, SelectFirst, SelectLast, ToggleSelect, CopyToOther, MoveToOther,
-        FocusPlaces
+        FocusPlaces, Redo
     ]
 );
 
@@ -190,6 +193,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-n", NewFolder, c),
         KeyBinding::new("shift-f4", OpenTerminal, c),
         KeyBinding::new("ctrl-z", Undo, c),
+        KeyBinding::new("ctrl-shift-z", Redo, c),
+        KeyBinding::new("ctrl-y", Redo, c),
         KeyBinding::new("ctrl-q", Quit, c),
         KeyBinding::new("escape", Escape, c),
         KeyBinding::new("enter", Activate, c),
@@ -214,6 +219,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-f6", MoveToOther, c),
         KeyBinding::new("ctrl-p", FocusPlaces, c),
     ]);
+}
+
+/// Điểm gắn GVfs (máy chủ đã kết nối) chứa `path`, nếu có.
+fn gvfs_mount_of(path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let root = crate::net::gvfs_root();
+        let first = path.strip_prefix(&root).ok()?.components().next()?;
+        Some(root.join(first))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 // ───────────────────────── Lệnh & menu ─────────────────────────
@@ -262,9 +282,32 @@ pub enum Cmd {
     NewFile,
     OpenTerminal(Option<PathBuf>),
     Undo,
+    Redo,
     Quit,
     Open,
     OpenWith(Arc<AppInfo>),
+    /// Đặt ứng dụng mặc định cho loại MIME.
+    SetDefaultApp(String, Arc<AppInfo>),
+    /// Bật/tắt một bit quyền trong hộp Thuộc tính.
+    PermToggle(u32),
+    PermRecursive,
+    PermApply,
+    /// Xem nhanh mục đang chọn (phím cách).
+    QuickLook,
+    DiskUsage(PathBuf),
+    AskConnect,
+    /// Kết nối lại sau khi người dùng chấp nhận máy chủ SSH lạ: (địa chỉ, mật khẩu).
+    Connect(String, String),
+    /// Chọn cách xử lý trùng tên cho một mục (`None` = tất cả).
+    ConflictSet(Option<usize>, ConflictPolicy),
+    ConflictApply,
+    /// Hỏi GitHub ngay và báo kết quả bằng hộp thoại.
+    CheckUpdate,
+    ToggleUpdateCheck,
+    /// Hỏi xác nhận cài bản mới (số phiên bản).
+    AskUpdate(String),
+    InstallUpdate(String),
+    RestartApp,
     OpenInNewTab(PathBuf),
     Navigate(PathBuf),
     SortBy(SortKey),
@@ -277,6 +320,10 @@ pub enum Cmd {
     AddToPlaces(PathBuf),
     RemovePlace(PathBuf),
     Unmount(String, PathBuf),
+    /// Gắn phân vùng chưa mount rồi mở nó.
+    Mount(String),
+    /// Ngắt kết nối máy chủ (điểm gắn GVfs).
+    Disconnect(PathBuf),
     Transfer(TransferKind, Vec<PathBuf>, PathBuf),
     CopyToOther,
     MoveToOther,
@@ -319,12 +366,17 @@ pub enum GitOp {
     AskNewBranch,
     NewBranch(String),
     Init(PathBuf),
+    /// Hỏi địa chỉ kho rồi clone vào thư mục này.
+    AskClone(PathBuf),
+    Clone(PathBuf, String),
 }
 
 #[derive(Clone)]
 enum PromptKind {
     Commit,
     NewBranch,
+    /// Địa chỉ kho cần clone vào thư mục này.
+    Clone(PathBuf),
     /// Tạo thẻ mới và gán cho các file này.
     NewTag(Vec<PathBuf>),
     /// "Nén thành…": tên file nén, định dạng đang chọn nằm trong `compress_fmt`.
@@ -406,7 +458,19 @@ struct MenuState {
     hamburger: bool,
 }
 
+/// Phần sửa quyền trong hộp Thuộc tính.
+struct PermEdit {
+    mode: u32,
+    orig: u32,
+    /// Các mục đang chọn không cùng quyền.
+    mixed: bool,
+    has_dir: bool,
+    recursive: bool,
+    busy: bool,
+}
+
 struct PropsState {
+    perm: Option<PermEdit>,
     paths: Vec<PathBuf>,
     title: String,
     icon: SharedString,
@@ -419,7 +483,7 @@ struct PropsState {
 enum Dialog {
     ConfirmDelete(Vec<PathBuf>),
     ConfirmEmptyTrash,
-    Conflict { kind: TransferKind, sources: Vec<PathBuf>, dest: PathBuf, count: usize },
+    Conflict { kind: TransferKind, sources: Vec<PathBuf>, dest: PathBuf, items: Vec<dialogs::ConflictItem> },
     Properties(PropsState),
     About,
     /// Kết quả lệnh (git log/diff/status, lỗi…).
@@ -427,6 +491,11 @@ enum Dialog {
     /// Hộp nhập một dòng (commit message, tên nhánh).
     Prompt { title: String, label: String, input: Entity<TextInput>, kind: PromptKind, needs_focus: bool, _sub: Subscription },
     Confirm { title: String, message: String, label: String, cmd: Cmd },
+    /// Biểu mẫu nhiều ô nhập (đổi tên hàng loạt, kết nối máy chủ).
+    Form(FormState),
+    /// Xem nhanh; `None` = chưa nạp mục nào.
+    QuickLook(Option<QuickPreview>),
+    Usage(UsageState),
 }
 
 struct Job {
@@ -460,6 +529,7 @@ pub struct MainWindow {
     menu: Option<MenuState>,
     dialog: Option<Dialog>,
     undo: Vec<UndoOp>,
+    redo: Vec<ops::RedoOp>,
     jobs: Vec<Job>,
     next_job: u64,
     clipboard: Option<(Vec<PathBuf>, bool, String)>,
@@ -491,10 +561,11 @@ impl MainWindow {
             tabs: Vec::new(),
             active_tab: 0,
             places: places::standard_places(),
-            devices: places::mounted_devices(),
+            devices: places::devices_quick(),
             menu: None,
             dialog: None,
             undo: Vec::new(),
+            redo: Vec::new(),
             jobs: Vec::new(),
             next_job: 1,
             clipboard: None,
@@ -510,18 +581,26 @@ impl MainWindow {
         };
         let pane = this.new_pane(start, window, cx);
         this.tabs.push(Tab { panes: vec![pane], active: 0 });
+        // Tự kiểm tra bản mới: một lần mỗi tiến trình, cách lần trước ít nhất 20 giờ.
+        {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            let s = cx.global::<Settings>();
+            if s.check_updates && now - s.last_update_check > 20 * 3600 && crate::update::claim_auto_check() {
+                this.check_update(false, cx);
+            }
+        }
         // Làm mới danh sách ổ đĩa & trạng thái thùng rác định kỳ (chạy nền).
         this._tasks.push(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let (devs, trash_empty) = cx
                     .background_executor()
-                    .spawn(async { (places::mounted_devices(), ops::trash_is_empty()) })
+                    .spawn(async { (places::all_devices(), ops::trash_is_empty()) })
                     .await;
                 let ok = this
                     .update(cx, |this, cx| {
                         let changed = devs.len() != this.devices.len()
-                            || devs.iter().zip(&this.devices).any(|(a, b)| a.path != b.path || a.usage != b.usage)
+                            || devs.iter().zip(&this.devices).any(|(a, b)| a.path != b.path || a.usage != b.usage || a.unmounted != b.unmounted)
                             || trash_empty != this.trash_empty;
                         if changed {
                             this.devices = devs;
@@ -620,6 +699,12 @@ impl MainWindow {
     }
 
     fn push_undo(&mut self, op: UndoOp) {
+        self.redo.clear();
+        self.push_undo_keep(op);
+    }
+
+    /// Như `push_undo` nhưng giữ ngăn xếp "làm lại" (dùng khi chính thao tác làm lại sinh ra nó).
+    fn push_undo_keep(&mut self, op: UndoOp) {
         self.undo.push(op);
         if self.undo.len() > 50 {
             self.undo.remove(0);
@@ -785,7 +870,81 @@ impl MainWindow {
                     self.start_transfer(TransferKind::Copy, paths, dir, ConflictPolicy::Rename, cx);
                 }
             }
-            Cmd::Rename => pane.update(cx, |p, cx| p.begin_rename(cx)),
+            Cmd::Rename => {
+                let paths = pane.read(cx).selected_paths();
+                if paths.len() > 1 {
+                    self.open_form(
+                        FormKind::BatchRename(paths),
+                        vec![("Đoạn chữ cần tìm", String::new(), false), ("Chữ thay thế hoặc mẫu tên, vd. Ảnh ##", String::new(), false)],
+                        window,
+                        cx,
+                    );
+                } else {
+                    pane.update(cx, |p, cx| p.begin_rename(cx))
+                }
+            }
+            Cmd::QuickLook => {
+                if pane.read(cx).cursor_entry().is_some() || !pane.read(cx).selected_paths().is_empty() {
+                    self.dialog = Some(Dialog::QuickLook(None));
+                }
+            }
+            Cmd::DiskUsage(dir) => self.start_usage(dir, cx),
+            Cmd::CheckUpdate => self.check_update(true, cx),
+            Cmd::ToggleUpdateCheck => {
+                let s = cx.global_mut::<Settings>();
+                s.check_updates = !s.check_updates;
+                s.save();
+            }
+            Cmd::AskUpdate(version) => {
+                let method = crate::update::method();
+                self.dialog = Some(Dialog::Confirm {
+                    title: "Cập nhật KDE Files".into(),
+                    message: format!(
+                        "Đã có bản {version} (bạn đang dùng {}).\n\n{}",
+                        crate::update::current_version(),
+                        method.describe()
+                    ),
+                    label: if method == crate::update::Method::Manual { "Mở trang tải về".into() } else { "Tải và cài đặt".into() },
+                    cmd: Cmd::InstallUpdate(version),
+                });
+            }
+            Cmd::InstallUpdate(version) => {
+                self.dialog = None;
+                self.install_update(version, cx);
+            }
+            Cmd::RestartApp => {
+                self.dialog = None;
+                let dir = pane.read(cx).path.clone();
+                match crate::update::spawn_after_exit(&dir) {
+                    Ok(()) => crate::single::quit(cx),
+                    Err(e) => pane.update(cx, |p, cx| p.show_message(e, true, cx)),
+                }
+            }
+            Cmd::ConflictSet(idx, policy) => {
+                if let Some(Dialog::Conflict { items, .. }) = &mut self.dialog {
+                    for (i, it) in items.iter_mut().enumerate() {
+                        if idx.is_none_or(|x| x == i) {
+                            it.choice = policy;
+                        }
+                    }
+                }
+            }
+            Cmd::ConflictApply => {
+                if let Some(Dialog::Conflict { kind, sources, dest, items }) = self.dialog.take() {
+                    let choices = items.into_iter().map(|it| (it.src, it.choice)).collect();
+                    self.start_transfer_with(kind, sources, dest, ConflictPolicy::Rename, choices, cx);
+                }
+            }
+            Cmd::AskConnect => self.open_form(
+                FormKind::Connect,
+                vec![("sftp://ten@may-chu/duong/dan", String::new(), false), ("Mật khẩu", String::new(), true)],
+                window,
+                cx,
+            ),
+            Cmd::Connect(addr, password) => {
+                self.dialog = None;
+                self.connect_server(addr, password, true, window, cx);
+            }
             Cmd::Trash => {
                 let p = pane.read(cx);
                 let paths = p.selected_paths();
@@ -843,12 +1002,44 @@ impl MainWindow {
                 if let Some(op) = self.undo.pop() {
                     let label = op.label();
                     match op.undo() {
-                        Ok(()) => self.notify_msg(label, cx),
+                        Ok(redo) => {
+                            self.redo.push(redo);
+                            self.notify_msg(format!("{label} (Ctrl+Shift+Z để làm lại)"), cx)
+                        }
                         Err(e) => pane.update(cx, |p, cx| p.show_message(format!("Không thể hoàn tác: {e}"), true, cx)),
                     }
-                    pane.update(cx, |p, cx| p.reload(cx));
+                    self.for_all_panes(cx, |p, cx| p.reload(cx));
                 }
             }
+            Cmd::Redo => {
+                if let Some(op) = self.redo.pop() {
+                    let label = op.label();
+                    match op.redo() {
+                        Ok(undo) => {
+                            self.push_undo_keep(undo);
+                            self.notify_msg(label, cx)
+                        }
+                        Err(e) => pane.update(cx, |p, cx| p.show_message(format!("Không thể làm lại: {e}"), true, cx)),
+                    }
+                    self.for_all_panes(cx, |p, cx| p.reload(cx));
+                }
+            }
+            Cmd::SetDefaultApp(mime, app) => match ops::set_default_app(&mime, &app) {
+                Ok(()) => self.notify_msg(format!("Đã đặt {} làm ứng dụng mặc định cho {mime}", app.name), cx),
+                Err(e) => pane.update(cx, |p, cx| p.show_message(e, true, cx)),
+            },
+            Cmd::PermToggle(bit) => {
+                if let Some(Dialog::Properties(PropsState { perm: Some(pe), .. })) = &mut self.dialog {
+                    pe.mode ^= bit;
+                    pe.mixed = false;
+                }
+            }
+            Cmd::PermRecursive => {
+                if let Some(Dialog::Properties(PropsState { perm: Some(pe), .. })) = &mut self.dialog {
+                    pe.recursive = !pe.recursive;
+                }
+            }
+            Cmd::PermApply => self.apply_permissions(cx),
             Cmd::Quit => crate::single::quit_command(window.window_handle(), cx),
             Cmd::SetDefault(set) => {
                 let title = if set { "Đặt làm trình quản lý file mặc định" } else { "Bỏ làm trình quản lý file mặc định" };
@@ -871,7 +1062,12 @@ impl MainWindow {
                 s.keep_running = !s.keep_running;
                 s.save();
             }
-            Cmd::Open => pane.update(cx, |p, cx| p.activate_selection(cx)),
+            Cmd::Open => {
+                if matches!(self.dialog, Some(Dialog::QuickLook(_))) {
+                    self.dialog = None;
+                }
+                pane.update(cx, |p, cx| p.activate_selection(cx))
+            }
             Cmd::OpenWith(app) => {
                 let files = pane.read(cx).selected_paths();
                 if let Err(e) = ops::launch_app(&app, &files) {
@@ -912,15 +1108,50 @@ impl MainWindow {
                         .output()
                         .map(|o| o.status.success())
                         .unwrap_or(false);
-                    ok || std::process::Command::new("umount").arg(&mnt).status().map(|s| s.success()).unwrap_or(false)
+                    let ok = ok || std::process::Command::new("umount").arg(&mnt).status().map(|s| s.success()).unwrap_or(false);
+                    (ok, places::all_devices_now())
                 });
                 self._tasks.push(cx.spawn(async move |this, cx| {
-                    let ok = task.await;
+                    let (ok, devices) = task.await;
                     let _ = this.update(cx, |this, cx| {
-                        this.devices = places::mounted_devices();
+                        this.devices = devices;
                         this.notify_msg(if ok { "Đã tháo thiết bị" } else { "Không thể tháo thiết bị" }, cx);
                     });
                 }));
+            }
+            Cmd::Mount(dev) => {
+                self.notify_msg(format!("Đang gắn {dev}…"), cx);
+                let task = cx.background_executor().spawn(async move { (places::mount_device(&dev), places::all_devices_now()) });
+                self._tasks.push(cx.spawn(async move |this, cx| {
+                    let (result, devices) = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.devices = devices;
+                        match result {
+                            Ok(path) => {
+                                this.notify_msg(format!("Đã gắn tại {}", path.display()), cx);
+                                this.pane().update(cx, |p, cx| p.navigate(path, cx));
+                            }
+                            Err(e) => this.pane().update(cx, |p, cx| p.show_message(format!("Không gắn được ổ: {e}"), true, cx)),
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
+            Cmd::Disconnect(mount) => {
+                #[cfg(target_os = "linux")]
+                {
+                    pane.update(cx, |p, cx| p.navigate(places::home_dir(), cx));
+                    let task = cx.background_executor().spawn(async move { crate::net::unmount(&mount) });
+                    self._tasks.push(cx.spawn(async move |this, cx| {
+                        let r = task.await;
+                        let _ = this.update(cx, |this, cx| match r {
+                            Ok(()) => this.notify_msg("Đã ngắt kết nối máy chủ", cx),
+                            Err(e) => this.pane().update(cx, |p, cx| p.show_message(e, true, cx)),
+                        });
+                    }));
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = mount;
             }
             Cmd::Transfer(kind, paths, dest) => self.begin_transfer(kind, paths, dest, cx),
             Cmd::CopyToOther | Cmd::MoveToOther => {
@@ -1087,7 +1318,8 @@ impl MainWindow {
         if conflicts.is_empty() {
             self.start_transfer(kind, sources, dest, ConflictPolicy::Rename, cx);
         } else {
-            self.dialog = Some(Dialog::Conflict { kind, sources, dest, count: conflicts.len() });
+            let items = dialogs::conflict_items(&sources, &dest);
+            self.dialog = Some(Dialog::Conflict { kind, sources, dest, items });
             cx.notify();
         }
     }
@@ -1098,6 +1330,19 @@ impl MainWindow {
         sources: Vec<PathBuf>,
         dest: PathBuf,
         policy: ConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_transfer_with(kind, sources, dest, policy, Vec::new(), cx);
+    }
+
+    /// Như `start_transfer`; `choices` = cách xử lý trùng tên riêng cho từng mục nguồn.
+    fn start_transfer_with(
+        &mut self,
+        kind: TransferKind,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        policy: ConflictPolicy,
+        choices: Vec<(PathBuf, ConflictPolicy)>,
         cx: &mut Context<Self>,
     ) {
         let id = self.next_job;
@@ -1118,7 +1363,10 @@ impl MainWindow {
         self.ensure_ticker(cx);
         let task = cx.background_executor().spawn({
             let (progress, cancel, dest) = (progress.clone(), cancel.clone(), dest.clone());
-            async move { ops::transfer(kind, &sources, &dest, policy, &cancel, &progress) }
+            async move {
+                let pick = |p: &Path| choices.iter().find(|(s, _)| s == p).map_or(policy, |(_, c)| *c);
+                ops::transfer_with(kind, &sources, &dest, &pick, &cancel, &progress)
+            }
         });
         let pane = self.pane();
         self._tasks.push(cx.spawn(async move |this, cx| {
@@ -1244,6 +1492,20 @@ impl MainWindow {
             self.run_git(dir, vec!["init".into()], "Khởi tạo kho Git".into(), false, cx);
             return;
         }
+        if let GitOp::AskClone(dir) = &op {
+            let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+            let initial = if git::looks_like_url(&clip) { clip.trim().to_string() } else { String::new() };
+            let label = format!("Địa chỉ kho (HTTPS hoặc SSH) — sẽ tải về \"{}\":", display_name(dir));
+            self.open_prompt_with("Clone kho Git".into(), label, "https://github.com/nguoi-dung/kho.git", &initial, PromptKind::Clone(dir.clone()), window, cx);
+            return;
+        }
+        if let GitOp::Clone(dir, url) = &op {
+            self.dialog = None;
+            let (dir, url) = (dir.clone(), url.clone());
+            let label = format!("Đang clone \"{}\"", git::clone_dir_name(&url));
+            self.start_job(label, cx, move |cancel, prog| git::clone(&dir, &url, cancel, prog).map(|p| vec![p]));
+            return;
+        }
         let Some(root) = self.git_root(cx) else { return };
         let specs = |paths: &[PathBuf]| -> Vec<String> { paths.iter().map(|p| git::rel(&root, p)).collect() };
         let with = |base: &[&str], paths: &[PathBuf]| -> Vec<String> {
@@ -1312,7 +1574,7 @@ impl MainWindow {
                 self.dialog = None;
                 self.run_git(root.clone(), vec!["switch".into(), "-c".into(), name.clone()], format!("Git: Tạo nhánh {name}"), false, cx)
             }
-            GitOp::Init(_) => {}
+            GitOp::Init(_) | GitOp::AskClone(_) | GitOp::Clone(..) => {}
         }
     }
 
@@ -1320,6 +1582,7 @@ impl MainWindow {
         match kind {
             PromptKind::Commit => self.run(Cmd::Git(GitOp::Commit(v)), window, cx),
             PromptKind::NewBranch => self.run(Cmd::Git(GitOp::NewBranch(v)), window, cx),
+            PromptKind::Clone(dir) => self.run(Cmd::Git(GitOp::Clone(dir, v)), window, cx),
             PromptKind::NewTag(paths) => {
                 self.dialog = None;
                 if paths.is_empty() {
@@ -1346,7 +1609,9 @@ impl MainWindow {
     #[allow(clippy::too_many_arguments)]
     fn open_prompt_with(&mut self, title: String, label: String, placeholder: &str, initial: &str, kind: PromptKind, _window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextInput::new(cx, placeholder.to_string(), initial));
-        if let Some(stem_end) = initial.find('.').filter(|i| *i > 0) {
+        if matches!(kind, PromptKind::Clone(_)) {
+            input.update(cx, |i, cx| i.select_range(0..initial.len(), cx));
+        } else if let Some(stem_end) = initial.find('.').filter(|i| *i > 0) {
             input.update(cx, |i, cx| i.select_range(0..stem_end, cx));
         }
         let k = kind.clone();
@@ -1363,7 +1628,7 @@ impl MainWindow {
                 window.focus(&this.focus);
                 this.close_dialog(cx);
             }
-            InputEvent::Changed => {}
+            InputEvent::Changed | InputEvent::Tab => {}
         });
         self.dialog = Some(Dialog::Prompt { title, label, input, kind, needs_focus: true, _sub: sub });
         cx.notify();
@@ -1394,7 +1659,11 @@ impl MainWindow {
     }
 
     fn dialog_has_pending_size(&self) -> bool {
-        matches!(&self.dialog, Some(Dialog::Properties(p)) if p.size.lock().unwrap().is_none())
+        match &self.dialog {
+            Some(Dialog::Properties(p)) => p.size.lock().unwrap().is_none(),
+            Some(Dialog::Usage(u)) => !u.data.lock().unwrap().done,
+            _ => false,
+        }
     }
 
     fn trash_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -1568,6 +1837,22 @@ impl MainWindow {
                 rows.push(("Ổ đĩa".into(), format!("{} trống / {}", fsmodel::format_size(free), fsmodel::format_size(total))));
             }
         }
+        let perm = (cfg!(unix) && !ops::is_in_trash(&paths[0])).then(|| {
+            let modes: Vec<u32> = paths
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| crate::sys::mode(&m) & 0o777)
+                .collect();
+            let first = modes.first().copied().unwrap_or(0o644);
+            PermEdit {
+                mode: first,
+                orig: first,
+                mixed: modes.iter().any(|m| *m != first),
+                has_dir: paths.iter().any(|p| p.is_dir()),
+                recursive: false,
+                busy: false,
+            }
+        });
         let size = Arc::new(Mutex::new(None));
         let cancel = Arc::new(AtomicBool::new(false));
         let needs_size = !dir_paths.is_empty();
@@ -1599,13 +1884,181 @@ impl MainWindow {
         if !needs_size {
             *size.lock().unwrap() = Some(String::new());
         }
-        self.dialog = Some(Dialog::Properties(PropsState { paths, title, icon, rows, size, cancel, _task: task }));
+        self.dialog = Some(Dialog::Properties(PropsState { perm, paths, title, icon, rows, size, cancel, _task: task }));
         self.ensure_ticker(cx);
     }
 
+    /// Áp quyền đang chọn trong hộp Thuộc tính; mục không thuộc về mình thì hỏi quyền quản trị.
+    fn apply_permissions(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Properties(PropsState { perm: Some(pe), paths, .. })) = &mut self.dialog else { return };
+        if pe.busy {
+            return;
+        }
+        pe.busy = true;
+        let (paths, mode, recursive) = (paths.clone(), pe.mode, pe.recursive);
+        let shown = paths.clone();
+        let task = cx.background_executor().spawn(async move {
+            let mut out = crate::perms::apply(&paths, mode, recursive);
+            if !out.denied.is_empty() {
+                match crate::perms::apply_as_root(&out.denied, mode, recursive) {
+                    Ok(()) => out.changed += out.denied.len() as u64,
+                    Err(e) => out.errors.push(format!("Không đủ quyền để đổi {} mục: {e}", out.denied.len())),
+                }
+            }
+            out
+        });
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            let out = task.await;
+            let _ = this.update(cx, |this, cx| {
+                // Hộp Thuộc tính còn mở cho đúng các mục này → đọc lại quyền thật từ đĩa tại chỗ
+                // (không dựng lại theo lựa chọn hiện tại, vốn có thể đã đổi trong lúc chờ).
+                if let Some(Dialog::Properties(ps)) = &mut this.dialog {
+                    if ps.paths == shown {
+                        let modes: Vec<u32> =
+                            shown.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| crate::sys::mode(&m) & 0o777).collect();
+                        if let Some(pe) = &mut ps.perm {
+                            let first = modes.first().copied().unwrap_or(pe.mode);
+                            pe.mode = first;
+                            pe.orig = first;
+                            pe.mixed = modes.iter().any(|m| *m != first);
+                            pe.busy = false;
+                        }
+                        if shown.len() == 1 {
+                            if let (Some(d), Some(row)) = (fsmodel::details(&shown[0]), ps.rows.iter_mut().find(|r| r.0 == "Quyền")) {
+                                row.1 = d.perms;
+                            }
+                        }
+                    }
+                }
+                if out.errors.is_empty() {
+                    this.notify_msg(format!("Đã đổi quyền {} mục", out.changed), cx);
+                } else {
+                    this.pane().update(cx, |p, cx| p.show_message(out.errors.join("\n"), true, cx));
+                }
+                this.for_all_panes(cx, |p, cx| p.reload(cx));
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Hỏi GitHub có bản mới không. `manual` = người dùng bấm (luôn báo kết quả); tự động thì chỉ
+    /// hiện nút ở thanh trạng thái khi có bản mới và im lặng nếu lỗi mạng.
+    fn check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        use crate::update::{self, Status};
+        if manual {
+            self.notify_msg("Đang kiểm tra bản mới…", cx);
+        }
+        let task = cx.background_executor().spawn(async { update::check() });
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if result.is_ok() {
+                    // Chỉ ghi mốc khi hỏi được GitHub; lỗi mạng thì lần mở sau thử lại.
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                    let s = cx.global_mut::<Settings>();
+                    s.last_update_check = now;
+                    s.save();
+                }
+                // Không đè lên hộp thoại người dùng đang mở dở.
+                let free = this.dialog.is_none();
+                match result {
+                    Ok(Some(v)) => {
+                        if !matches!(update::status(), Status::Installing(_) | Status::Installed(_)) {
+                            update::set_status(Status::Available(v.clone()));
+                        }
+                        if manual && free {
+                            let method = update::method();
+                            this.dialog = Some(Dialog::Confirm {
+                                title: "Cập nhật KDE Files".into(),
+                                message: format!("Đã có bản {v} (bạn đang dùng {}).\n\n{}", update::current_version(), method.describe()),
+                                label: if method == update::Method::Manual { "Mở trang tải về".into() } else { "Tải và cài đặt".into() },
+                                cmd: Cmd::InstallUpdate(v),
+                            });
+                        } else {
+                            this.notify_msg(format!("Đã có KDE Files {v} — bấm \"Cập nhật\" ở thanh trạng thái"), cx);
+                        }
+                    }
+                    Ok(None) if manual && free => {
+                        this.dialog = Some(Dialog::Text {
+                            title: "Cập nhật KDE Files".into(),
+                            body: format!("Bạn đang dùng bản mới nhất ({}).", update::current_version()),
+                        })
+                    }
+                    Ok(None) if manual => this.notify_msg(format!("Bạn đang dùng bản mới nhất ({})", update::current_version()), cx),
+                    Err(e) if manual && free => this.dialog = Some(Dialog::Text { title: "Không kiểm tra được bản mới".into(), body: e }),
+                    Err(e) if manual => this.notify_msg(format!("Không kiểm tra được bản mới: {e}"), cx),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Tải và cài bản `version` ở nền (hiện tiến độ ở thanh trạng thái), xong thì mời khởi động lại.
+    fn install_update(&mut self, version: String, cx: &mut Context<Self>) {
+        use crate::update::{self, Method, Status};
+        let method = update::method();
+        if method == Method::Manual {
+            if let Err(e) = ops::open_default(Path::new(&update::releases_page())) {
+                self.pane().update(cx, |p, cx| p.show_message(e, true, cx));
+            }
+            return;
+        }
+        if matches!(update::status(), Status::Installing(_)) {
+            return;
+        }
+        update::set_status(Status::Installing(version.clone()));
+        let id = self.next_job;
+        self.next_job += 1;
+        let progress = Arc::new(Progress::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.jobs.push(Job { id, label: format!("Đang tải KDE Files {version}"), progress: progress.clone(), cancel: cancel.clone() });
+        self.ensure_ticker(cx);
+        let task = cx.background_executor().spawn({
+            let version = version.clone();
+            async move { update::install(&version, &method, &cancel, &progress) }
+        });
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.jobs.retain(|j| j.id != id);
+                match result {
+                    Ok(()) => {
+                        update::set_status(Status::Installed(version.clone()));
+                        if this.dialog.is_none() {
+                            this.dialog = Some(Dialog::Confirm {
+                                title: "Đã cài bản mới".into(),
+                                message: format!("KDE Files {version} đã được cài. Khởi động lại để dùng bản mới? Các cửa sổ đang mở sẽ đóng."),
+                                label: "Khởi động lại".into(),
+                                cmd: Cmd::RestartApp,
+                            });
+                        } else {
+                            // Đang có hộp thoại khác: không đè lên, nút ở thanh trạng thái vẫn chờ sẵn.
+                            this.notify_msg(format!("Đã cài KDE Files {version} — bấm \"Khởi động lại\" ở thanh trạng thái"), cx);
+                        }
+                    }
+                    Err(e) => {
+                        update::set_status(Status::Available(version.clone()));
+                        if e == crate::copier::CANCELLED {
+                            this.notify_msg("Đã huỷ cập nhật", cx);
+                        } else if this.dialog.is_none() {
+                            this.dialog = Some(Dialog::Text { title: "Cập nhật thất bại".into(), body: e });
+                        } else {
+                            this.pane().update(cx, |p, cx| p.show_message(format!("Cập nhật thất bại: {e}"), true, cx));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
-        if let Some(Dialog::Properties(p)) = &self.dialog {
-            p.cancel.store(true, Ordering::Relaxed);
+        match &self.dialog {
+            Some(Dialog::Properties(p)) => p.cancel.store(true, Ordering::Relaxed),
+            Some(Dialog::Usage(u)) => u.cancel.store(true, Ordering::Relaxed),
+            _ => {}
         }
         self.dialog = None;
         cx.notify();
@@ -1653,6 +2106,19 @@ impl MainWindow {
                     })
                     .collect();
                 v.push(MenuItem::sub("Mở bằng", Some("document-open"), others, cx));
+                // Menu chỉ có một cấp con nên đặt mục này ngang hàng với "Mở bằng".
+                let mime = first.mime.name.to_string();
+                let defaults: Vec<MenuItem> = apps
+                    .iter()
+                    .take(13)
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let icon = icons::lookup(th, &a.icon, 16).unwrap_or_default();
+                        let item = MenuItem::new(a.name.clone(), None, Cmd::SetDefaultApp(mime.clone(), a.clone()), cx);
+                        if i == 0 { item.checked(true) } else { item.icon_path(icon) }
+                    })
+                    .collect();
+                v.push(MenuItem::sub("Ứng dụng mặc định cho loại này", Some("starred"), defaults, cx));
             }
             v.push(MenuItem::sep());
         }
@@ -1663,7 +2129,13 @@ impl MainWindow {
             v.push(MenuItem::new("Dán vào thư mục", Some("edit-paste"), Cmd::PasteInto(dir.clone()), cx));
         }
         v.push(MenuItem::new("Nhân bản tại đây", Some("edit-duplicate"), Cmd::Duplicate, cx).key("Ctrl+D"));
-        v.push(MenuItem::new("Đổi tên…", Some("edit-rename"), Cmd::Rename, cx).key("F2").enabled(n == 1));
+        v.push(MenuItem::new(if n > 1 { format!("Đổi tên {n} mục…") } else { "Đổi tên…".to_string() }, Some("edit-rename"), Cmd::Rename, cx).key("F2"));
+        if n == 1 {
+            v.push(MenuItem::new("Xem nhanh", Some("view-preview"), Cmd::QuickLook, cx).key("Phím cách"));
+        }
+        if let Some(dir) = &single_dir {
+            v.push(MenuItem::new("Phân tích dung lượng", Some("disk-usage"), Cmd::DiskUsage(dir.clone()), cx));
+        }
         if let Some(dir) = &single_dir {
             v.push(MenuItem::new("Thêm vào Địa điểm", Some("bookmark-new"), Cmd::AddToPlaces(dir.clone()), cx));
         }
@@ -1860,7 +2332,10 @@ impl MainWindow {
             MenuItem::new("Mở Terminal tại đây", Some("utilities-terminal"), Cmd::OpenTerminal(Some(path)), cx).key("Shift+F4"),
         ]
         .into_iter()
+        .chain([MenuItem::new("Phân tích dung lượng", Some("disk-usage"), Cmd::DiskUsage(p.path.clone()), cx)])
+        .chain(gvfs_mount_of(&p.path).map(|m| MenuItem::new("Ngắt kết nối máy chủ này", Some("media-eject"), Cmd::Disconnect(m), cx)))
         .chain(self.repo_git_menu(cx))
+        .chain(git::available().then(|| MenuItem::new("Clone kho Git về đây…", Some("download"), Cmd::Git(GitOp::AskClone(p.path.clone())), cx)))
         .chain([MenuItem::sep(), MenuItem::new("Thuộc tính", Some("document-properties"), Cmd::Properties, cx).key("Alt+Enter")])
         .collect()
     }
@@ -1878,6 +2353,7 @@ impl MainWindow {
             MenuItem::sub("Tạo mới", Some("document-new"), create, cx),
             MenuItem::new("Thẻ mới", Some("tab-new"), Cmd::NewTab, cx).key("Ctrl+T"),
             MenuItem::new(undo_label, Some("edit-undo"), Cmd::Undo, cx).key("Ctrl+Z").enabled(!self.undo.is_empty()),
+            MenuItem::new(self.redo.last().map(|r| r.label()).unwrap_or("Làm lại"), Some("edit-redo"), Cmd::Redo, cx).key("Ctrl+Shift+Z").enabled(!self.redo.is_empty()),
             MenuItem::sep(),
             MenuItem::new("Chọn tất cả", Some("edit-select-all"), Cmd::SelectAll, cx).key("Ctrl+A"),
             MenuItem::new("Đảo lựa chọn", Some("edit-select-invert"), Cmd::InvertSelection, cx).key("Ctrl+Shift+A"),
@@ -1908,9 +2384,24 @@ impl MainWindow {
                     .checked(cx.global::<Settings>().keep_running),
             );
         }
+        // Gom vào một menu con để menu ☰ không dài quá chiều cao cửa sổ.
+        let mut tools = Vec::new();
+        if cfg!(target_os = "linux") {
+            tools.push(MenuItem::new("Kết nối máy chủ…", Some("network-server"), Cmd::AskConnect, cx));
+        }
+        tools.push(MenuItem::new("Phân tích dung lượng", Some("disk-usage"), Cmd::DiskUsage(p.path.clone()), cx));
+        tools.push(MenuItem::new("Mở Terminal", Some("utilities-terminal"), Cmd::OpenTerminal(None), cx).key("Shift+F4"));
+        tools.push(MenuItem::sep());
+        tools.push(match crate::update::status() {
+            crate::update::Status::Available(v) => MenuItem::new(format!("Cập nhật lên bản {v}…"), Some("download"), Cmd::AskUpdate(v), cx),
+            crate::update::Status::Installed(v) => MenuItem::new(format!("Khởi động lại để dùng bản {v}"), Some("edit-redo"), Cmd::RestartApp, cx),
+            crate::update::Status::Installing(_) => MenuItem::new("Đang cập nhật…", Some("download"), Cmd::CheckUpdate, cx).enabled(false),
+            crate::update::Status::Idle => MenuItem::new("Kiểm tra cập nhật", Some("download"), Cmd::CheckUpdate, cx),
+        });
+        tools.push(MenuItem::new("Tự kiểm tra bản mới", None, Cmd::ToggleUpdateCheck, cx).checked(s.check_updates));
         v.extend([
             MenuItem::sep(),
-            MenuItem::new("Mở Terminal", Some("utilities-terminal"), Cmd::OpenTerminal(None), cx).key("Shift+F4"),
+            MenuItem::sub("Công cụ", Some("utilities-terminal"), tools, cx),
             MenuItem::new("Giới thiệu", Some("help-about"), Cmd::About, cx),
             MenuItem::new("Thoát", Some("application-exit"), Cmd::Quit, cx).key("Ctrl+Q"),
         ]);
@@ -1949,10 +2440,17 @@ impl MainWindow {
     }
 
     fn place_menu(&self, place: &Place, cx: &App) -> Vec<MenuItem> {
+        if let (true, Some(dev)) = (place.unmounted, &place.device) {
+            return vec![MenuItem::new("Gắn và mở", Some("drive-harddisk"), Cmd::Mount(dev.clone()), cx)];
+        }
         let mut v = vec![
             MenuItem::new("Mở trong thẻ mới", Some("tab-new"), Cmd::OpenInNewTab(place.path.clone()), cx),
             MenuItem::new("Mở Terminal tại đây", Some("utilities-terminal"), Cmd::OpenTerminal(Some(place.path.clone())), cx),
         ];
+        if place.section == PlaceSection::Remote && cfg!(target_os = "linux") {
+            v.push(MenuItem::sep());
+            v.push(MenuItem::new("Kết nối máy chủ…", Some("network-server"), Cmd::AskConnect, cx));
+        }
         if place.path == places::trash_files_dir() {
             v.push(MenuItem::sep());
             v.push(MenuItem::new("Dọn sạch Thùng rác", Some("edit-delete"), Cmd::ConfirmEmptyTrash, cx).enabled(!self.trash_empty));
@@ -2120,7 +2618,7 @@ impl MainWindow {
         for (label, p) in cx.global::<Settings>().bookmarks.clone() {
             all.insert(
                 all.iter().position(|x| x.section != PlaceSection::Places).unwrap_or(all.len()),
-                Place { label, path: p, icon: "folder", section: PlaceSection::Places, removable: false, device: None, usage: None },
+                Place { label, path: p, icon: "folder", section: PlaceSection::Places, removable: false, device: None, usage: None, unmounted: false },
             );
         }
         all.extend(self.devices.iter().cloned());
@@ -2162,6 +2660,7 @@ impl MainWindow {
             let path2 = place.path.clone();
             let path3 = place.path.clone();
             let place2 = place.clone();
+            let unmounted = place.unmounted;
             let eject = (place.removable && place.device.is_some()).then(|| {
                 let dev = place.device.clone().unwrap();
                 let mnt = place.path.clone();
@@ -2188,13 +2687,22 @@ impl MainWindow {
                     .text_color(th.text)
                     .when(active, |d| d.bg(sel).border_color(sel_b).font_weight(FontWeight::MEDIUM))
                     .when(!active, |d| d.border_color(gpui::transparent_black()).hover(move |s| s.bg(hover).border_color(hover_b)))
+                    .when(unmounted, |d| d.text_color(th.text_muted))
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.run(Cmd::Navigate(path.clone()), w, cx);
+                        if unmounted {
+                            this.run(Cmd::Mount(path.to_string_lossy().to_string()), w, cx);
+                        } else {
+                            this.run(Cmd::Navigate(path.clone()), w, cx);
+                        }
                         w.focus(&this.focus);
                     }))
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, _, w, cx| this.run(Cmd::OpenInNewTab(path2.clone()), w, cx)),
+                        cx.listener(move |this, _, w, cx| {
+                            if !unmounted {
+                                this.run(Cmd::OpenInNewTab(path2.clone()), w, cx)
+                            }
+                        }),
                     )
                     .on_mouse_down(
                         MouseButton::Right,
@@ -2210,6 +2718,9 @@ impl MainWindow {
                         let dest = path3.clone();
                         move |this, d: &DraggedFiles, w, cx| {
                             let pos = w.mouse_position();
+                            if unmounted {
+                                return;
+                            }
                             if dest == places::trash_files_dir() {
                                 this.trash_paths(d.paths.clone(), cx);
                             } else {
@@ -2221,6 +2732,9 @@ impl MainWindow {
                         let dest = path3;
                         move |this, d: &ExternalPaths, w, cx| {
                             let pos = w.mouse_position();
+                            if unmounted {
+                                return;
+                            }
                             this.drop_files(d.paths().to_vec(), dest.clone(), pos, w, cx);
                         }
                     }))
@@ -2232,7 +2746,7 @@ impl MainWindow {
                             .flex_1()
                             .min_w_0()
                             .gap(px(3.))
-                            .child(div().truncate().child(place.label.clone()))
+                            .child(div().truncate().child(if unmounted { format!("{} (chưa gắn)", place.label) } else { place.label.clone() }))
                             .children(place.usage.map(|(total, free)| {
                                 // Thanh mức sử dụng (giống Dolphin): đỏ khi dùng > 90%.
                                 let used = if total > 0 { (1.0 - free as f32 / total as f32).clamp(0., 1.) } else { 0. };
@@ -2490,6 +3004,28 @@ impl MainWindow {
                         .child(div().h_full().rounded(px(crate::theme::RADIUS)).w(px(90. * used)).bg(if used > 0.9 { th.danger } else { th.accent })),
                 )
         });
+        // Nút cập nhật: chỉ hiện khi có bản mới hoặc đã cài xong chờ khởi động lại.
+        let update_chip = match crate::update::status() {
+            crate::update::Status::Available(v) => Some((format!("Cập nhật {v}"), Cmd::AskUpdate(v))),
+            crate::update::Status::Installed(v) => Some((format!("Khởi động lại để dùng {v}"), Cmd::RestartApp)),
+            _ => None,
+        }
+        .map(|(label, cmd)| {
+            div()
+                .id("update-chip")
+                .flex_none()
+                .mx(px(6.))
+                .px(px(8.))
+                .py(px(1.))
+                .rounded(px(crate::theme::RADIUS))
+                .bg(th.accent)
+                .text_color(th.accent_text)
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .child(label)
+                .on_click(cx.listener(move |this, _, w, cx| this.run(cmd.clone(), w, cx)))
+        });
         let job = self.jobs.first().map(|j| {
             let total = j.progress.total_bytes.load(Ordering::Relaxed);
             let done = j.progress.done_bytes.load(Ordering::Relaxed);
@@ -2500,7 +3036,7 @@ impl MainWindow {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().child(format!("{} — {}/{} tệp", j.label, df, tf)))
+                .child(div().child(if tf > 0 { format!("{} — {}/{} tệp", j.label, df, tf) } else if total == 100 { format!("{} — {}%", j.label, done.min(100)) } else { j.label.clone() }))
                 .child(
                     div()
                         .w(px(140.))
@@ -2580,6 +3116,7 @@ impl MainWindow {
             .text_size(px(12.))
             .text_color(th.text)
             .child(div().flex_1().min_w_0().child(left))
+            .children(update_chip)
             .child(
                 div()
                     .flex()
@@ -2720,7 +3257,15 @@ impl MainWindow {
                 window.focus(&fh);
             }
         }
-        let wide = matches!(self.dialog, Some(Dialog::Text { .. }));
+        if let Some(Dialog::Form(f)) = &mut self.dialog {
+            if f.needs_focus {
+                f.needs_focus = false;
+                let fh = f.inputs[0].read(cx).focus_handle.clone();
+                window.focus(&fh);
+            }
+        }
+        self.refresh_quicklook(cx);
+        let wide = matches!(self.dialog, Some(Dialog::Text { .. } | Dialog::QuickLook(_) | Dialog::Usage(_) | Dialog::Conflict { .. }));
         let dialog = self.dialog.as_ref()?;
         let (title, body, buttons): (String, AnyElement, Vec<AnyElement>) = match dialog {
             Dialog::ConfirmDelete(paths) => {
@@ -2762,33 +3307,7 @@ impl MainWindow {
                     ],
                 )
             }
-            Dialog::Conflict { kind, sources, dest, count } => {
-                let mk = |policy: ConflictPolicy| {
-                    let (kind, sources, dest) = (*kind, sources.clone(), dest.clone());
-                    let this = cx.entity();
-                    move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                        let (sources, dest) = (sources.clone(), dest.clone());
-                        this.update(cx, |w, cx| {
-                            w.dialog = None;
-                            w.start_transfer(kind, sources, dest, policy, cx);
-                        });
-                    }
-                };
-                let (a, b, c) = (mk(ConflictPolicy::Rename), mk(ConflictPolicy::Overwrite), mk(ConflictPolicy::Skip));
-                let this = cx.entity();
-                (
-                    "Mục đã tồn tại".into(),
-                    div()
-                        .child(format!("{count} mục đã tồn tại trong \"{}\". Bạn muốn làm gì?", display_name(dest)))
-                        .into_any_element(),
-                    vec![
-                        ui::dialog_button("dlg-rename", "Giữ cả hai", true, cx, a),
-                        ui::dialog_button("dlg-over", "Ghi đè", false, cx, b),
-                        ui::dialog_button("dlg-skip", "Bỏ qua", false, cx, c),
-                        ui::dialog_button("dlg-cancel", "Huỷ", false, cx, move |_, _, cx| this.update(cx, |w, cx| w.close_dialog(cx))),
-                    ],
-                )
-            }
+            Dialog::Conflict { dest, items, .. } => self.render_conflict(dest, items, window, cx),
             Dialog::Properties(p) => {
                 let size = p.size.lock().unwrap().clone();
                 let mut rows = p.rows.clone();
@@ -2807,7 +3326,83 @@ impl MainWindow {
                             .child(div().flex_1().min_w_0().child(v)),
                     );
                 }
+                let perm_ui = p.perm.as_ref().map(|pe| {
+                    let cell = |d: gpui::Div| d.w(px(64.)).flex().justify_center();
+                    let mut tbl = div().flex().flex_col().gap(px(6.)).child(
+                        div()
+                            .flex()
+                            .text_color(th.text_muted)
+                            .text_size(px(12.))
+                            .child(div().w(px(130.)))
+                            .child(cell(div()).child("Đọc"))
+                            .child(cell(div()).child("Ghi"))
+                            .child(cell(div()).child("Chạy")),
+                    );
+                    for (r, (label, shift)) in [("Chủ sở hữu", 6u32), ("Nhóm", 3), ("Người khác", 0)].into_iter().enumerate() {
+                        let mut row = div().flex().items_center().child(div().w(px(130.)).text_right().pr(px(10.)).text_color(th.text_muted).child(label));
+                        for (c, bit) in [4u32, 2, 1].into_iter().enumerate() {
+                            let bit = bit << shift;
+                            let on = pe.mode & bit != 0;
+                            row = row.child(cell(div()).child(
+                                div()
+                                    .id(("perm", r * 3 + c))
+                                    .size(px(18.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .border_color(if on { th.accent } else { th.border_strong })
+                                    .when(on, |d| d.bg(th.accent).text_color(th.accent_text).child("✓"))
+                                    .on_click(cx.listener(move |this, _, w, cx| this.run(Cmd::PermToggle(bit), w, cx))),
+                            ));
+                        }
+                        tbl = tbl.child(row);
+                    }
+                    let rec = pe.recursive;
+                    let summary = format!(
+                        "Dạng số: {:03o}   {}{}",
+                        pe.mode,
+                        &fsmodel::permissions_string(pe.mode, false, false)[1..],
+                        if pe.mixed { "   (các mục đang chọn có quyền khác nhau)" } else { "" }
+                    );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(div().h(px(1.)).bg(th.border))
+                        .child(div().font_weight(FontWeight::MEDIUM).child("Phân quyền"))
+                        .child(tbl)
+                        .child(div().pl(px(130.)).text_size(px(12.)).text_color(th.text_muted).child(summary))
+                        .children(pe.has_dir.then(|| {
+                            div()
+                                .id("perm-rec")
+                                .pl(px(130.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, w, cx| this.run(Cmd::PermRecursive, w, cx)))
+                                .child(
+                                    div()
+                                        .size(px(18.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.))
+                                        .border_color(if rec { th.accent } else { th.border_strong })
+                                        .when(rec, |d| d.bg(th.accent).text_color(th.accent_text).child("✓")),
+                                )
+                                .child("Áp dụng cho mọi thứ bên trong thư mục")
+                        }))
+                });
+                let perm_dirty = p.perm.as_ref().is_some_and(|pe| !pe.busy && (pe.mode != pe.orig || pe.mixed || pe.recursive));
                 let this = cx.entity();
+                let this_apply = cx.entity();
                 let n = p.paths.len();
                 (
                     format!("Thuộc tính — {}", p.title),
@@ -2825,8 +3420,13 @@ impl MainWindow {
                         )
                         .child(div().h(px(1.)).bg(th.border))
                         .child(grid)
+                        .children(perm_ui)
                         .into_any_element(),
-                    vec![ui::dialog_button("dlg-ok", "Đóng", true, cx, move |_, _, cx| this.update(cx, |w, cx| w.close_dialog(cx)))],
+                    perm_dirty
+                        .then(|| ui::dialog_button("dlg-perm", "Áp dụng quyền", true, cx, move |_, w, cx| this_apply.update(cx, |t, cx| t.run(Cmd::PermApply, w, cx))))
+                        .into_iter()
+                        .chain([ui::dialog_button("dlg-ok", "Đóng", !perm_dirty, cx, move |_, _, cx| this.update(cx, |w, cx| w.close_dialog(cx)))])
+                        .collect(),
                 )
             }
             Dialog::Text { title, body } => {
@@ -2957,6 +3557,10 @@ impl MainWindow {
                     ],
                 )
             }
+            Dialog::Form(f) => self.render_form(f, cx),
+            Dialog::QuickLook(None) => return None,
+            Dialog::QuickLook(Some(q)) => self.render_quicklook(q, window, cx),
+            Dialog::Usage(u) => self.render_usage(u, window, cx),
             Dialog::About => {
                 let this = cx.entity();
                 (
@@ -3025,8 +3629,21 @@ impl MainWindow {
 
     /// Chữ gõ vào danh sách file (phím thường lẫn chữ từ bộ gõ fcitx/ibus) → tìm nhanh.
     fn type_ahead_input(&mut self, text: &str, marked: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window) || self.dialog.is_some() || self.menu.is_some() {
+        if !self.focus.is_focused(window) || self.menu.is_some() {
             return;
+        }
+        // Phím cách: đóng/mở xem nhanh (trừ khi đang gõ dở tên để tìm nhanh).
+        if matches!(self.dialog, Some(Dialog::QuickLook(_))) {
+            if text == " " && !marked {
+                self.close_dialog(cx);
+            }
+            return;
+        }
+        if self.dialog.is_some() {
+            return;
+        }
+        if text == " " && !marked && !self.pane().read(cx).type_ahead_active() {
+            return self.run(Cmd::QuickLook, window, cx);
         }
         self.pane().update(cx, |p, cx| p.type_ahead(text, marked, cx));
     }
@@ -3234,6 +3851,7 @@ impl Render for MainWindow {
             NewFile => Cmd::NewFile,
             OpenTerminal => Cmd::OpenTerminal(None),
             Undo => Cmd::Undo,
+            Redo => Cmd::Redo,
             Quit => Cmd::Quit,
             Activate => Cmd::Open,
             CopyToOther => Cmd::CopyToOther,

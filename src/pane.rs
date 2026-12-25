@@ -119,7 +119,7 @@ pub fn compute_visible(entries: &[Entry], spec: &ViewSpec) -> (Vec<u32>, Stats) 
     let mut v: Vec<u32> = entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| (spec.show_hidden || !e.is_hidden || spec.searching) && (f.is_empty() || e.key.contains(f)))
+        .filter(|(_, e)| (spec.show_hidden || !e.is_hidden || spec.searching) && (f.is_empty() || crate::search::name_matches(&e.key, f)))
         .map(|(i, _)| i as u32)
         .collect();
     fsmodel::sort_indices(entries, &mut v, spec.sort_key, spec.sort_desc, spec.folders_first);
@@ -146,6 +146,7 @@ struct RenameState {
 pub struct SearchState {
     pub input: Entity<TextInput>,
     pub query: String,
+    pub opts: crate::search::Opts,
     cancel: Arc<AtomicBool>,
     pub running: bool,
     needs_focus: bool,
@@ -402,7 +403,7 @@ impl Pane {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.search.as_ref().is_some_and(|s| !s.query.is_empty()) {
+        if self.search.as_ref().is_some_and(|s| !s.query.is_empty() || s.opts.filtering()) {
             self.restart_search(cx);
         } else {
             self.load(false, cx);
@@ -618,7 +619,7 @@ impl Pane {
                 while rx.try_recv().is_ok() {}
                 let ok = this
                     .update(cx, |this, cx| {
-                        if this.search.as_ref().is_none_or(|s| s.query.is_empty()) {
+                        if this.search.as_ref().is_none_or(|s| s.query.is_empty() && !s.opts.filtering()) {
                             this.load(false, cx);
                         }
                     })
@@ -1012,6 +1013,11 @@ impl Pane {
         }
     }
 
+    /// Đang gõ dở một chuỗi tìm nhanh (dấu cách lúc này là một phần của tên, không phải "xem nhanh").
+    pub fn type_ahead_active(&self) -> bool {
+        (!self.type_ahead.0.is_empty() || !self.type_ahead_marked.is_empty()) && self.type_ahead.1.elapsed() <= Duration::from_millis(900)
+    }
+
     pub fn type_ahead_marked_len(&self) -> usize {
         self.type_ahead_marked.encode_utf16().count()
     }
@@ -1085,7 +1091,7 @@ impl Pane {
         let sub = cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
             InputEvent::Confirm => this.commit_rename(cx),
             InputEvent::Cancel => this.cancel_rename(cx),
-            InputEvent::Changed => {}
+            InputEvent::Changed | InputEvent::Tab => {}
         });
         self.rename = Some(RenameState { entry, input, needs_focus: true, _subs: vec![sub] });
         self.scroll_to_cursor();
@@ -1162,7 +1168,7 @@ impl Pane {
                 cx.emit(PaneEvent::ReturnFocus);
                 cx.notify();
             }
-            InputEvent::Changed => {}
+            InputEvent::Changed | InputEvent::Tab => {}
         });
         self.location_edit = Some((input, true, sub));
         cx.notify();
@@ -1185,6 +1191,7 @@ impl Pane {
             }
             InputEvent::Cancel => this.close_filter(cx),
             InputEvent::Confirm => cx.emit(PaneEvent::ReturnFocus),
+            InputEvent::Tab => {}
         });
         self.filter = Some(FilterState { input, needs_focus: true, _sub: sub });
         cx.notify();
@@ -1204,7 +1211,7 @@ impl Pane {
             self.close_search(true, cx);
             return;
         }
-        let input = cx.new(|cx| TextInput::new(cx, "Tìm tên file trong thư mục này và thư mục con…", ""));
+        let input = cx.new(|cx| TextInput::new(cx, "Tìm trong thư mục này và thư mục con (gõ không dấu cũng được)…", ""));
         let sub = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| match ev {
             InputEvent::Changed => {
                 let q = input.read(cx).value();
@@ -1215,10 +1222,12 @@ impl Pane {
             }
             InputEvent::Cancel => this.close_search(true, cx),
             InputEvent::Confirm => cx.emit(PaneEvent::ReturnFocus),
+            InputEvent::Tab => {}
         });
         self.search = Some(SearchState {
             input,
             query: String::new(),
+            opts: Default::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             needs_focus: true,
@@ -1231,7 +1240,7 @@ impl Pane {
     fn close_search(&mut self, reload: bool, cx: &mut Context<Self>) {
         let Some(s) = self.search.take() else { return };
         s.cancel.store(true, Ordering::Relaxed);
-        let had_query = !s.query.is_empty();
+        let had_query = !s.query.is_empty() || s.opts.filtering();
         if reload {
             if had_query {
                 self.load(false, cx);
@@ -1247,8 +1256,9 @@ impl Pane {
         s.cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         s.cancel = cancel.clone();
-        let query = s.query.to_lowercase();
-        if query.is_empty() {
+        let query = s.query.trim().to_lowercase();
+        let opts = s.opts;
+        if query.is_empty() && !opts.filtering() {
             s.running = false;
             s._task = None;
             self.load(false, cx);
@@ -1269,7 +1279,7 @@ impl Pane {
                 return;
             }
             let cancel2 = cancel.clone();
-            std::thread::spawn(move || search_worker(root, query, show_hidden, cancel2, tx));
+            std::thread::spawn(move || crate::search::worker(root, query, opts, show_hidden, cancel2, tx));
             while let Some(batch) = rx.next().await {
                 let first = first.clone();
                 let ok = this
@@ -1924,7 +1934,7 @@ impl Pane {
                 format!("Không thể mở thư mục: {e}")
             } else if self.search.as_ref().is_some_and(|s| s.running) {
                 "Đang tìm…".into()
-            } else if self.search.as_ref().is_some_and(|s| !s.query.is_empty()) {
+            } else if self.search.as_ref().is_some_and(|s| !s.query.is_empty() || s.opts.filtering()) {
                 "Không tìm thấy kết quả".into()
             } else if !self.filter_text.is_empty() {
                 "Không có mục nào khớp bộ lọc".into()
@@ -2114,6 +2124,41 @@ impl Pane {
             let running = s.running;
             let input = s.input.clone();
             let root = display_name(&self.path);
+            let opts = s.opts;
+            let chip = |id: &'static str, label: String, on: bool| {
+                let hover = th.button_hover;
+                div()
+                    .id(id)
+                    .flex_none()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(crate::theme::RADIUS))
+                    .border_1()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .border_color(if on { th.accent } else { th.border_strong })
+                    .when(on, |d| d.bg(th.sel_bg))
+                    .hover(move |s| s.bg(hover))
+                    .child(label)
+            };
+            let set = |f: fn(&mut crate::search::Opts)| {
+                cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
+                    if let Some(s) = &mut this.search {
+                        f(&mut s.opts);
+                        // Giữ con trỏ trong ô tìm để gõ tiếp được ngay.
+                        let fh = s.input.read(cx).focus_handle.clone();
+                        window.focus(&fh);
+                    }
+                    this.restart_search(cx);
+                })
+            };
+            use crate::search::{AGES, KINDS, SIZES};
+            let chips = [
+                chip("search-content", "Cả nội dung".into(), opts.content).on_click(set(|o| o.content = !o.content)),
+                chip("search-kind", KINDS[opts.kind].into(), opts.kind != 0).on_click(set(|o| o.kind = (o.kind + 1) % KINDS.len())),
+                chip("search-age", AGES[opts.age].0.into(), opts.age != 0).on_click(set(|o| o.age = (o.age + 1) % AGES.len())),
+                chip("search-size", SIZES[opts.size].0.into(), opts.size != 0).on_click(set(|o| o.size = (o.size + 1) % SIZES.len())),
+            ];
             bars.push(
                 div()
                     .flex()
@@ -2125,9 +2170,11 @@ impl Pane {
                     .border_b_1()
                     .border_color(th.border)
                     .child(ui::action_icon("edit-find", cx))
-                    .child(div().flex_1().child(input))
+                    .child(div().flex_1().min_w(px(120.)).child(input))
+                    .children(chips)
                     .child(
                         div()
+                            .flex_none()
                             .text_color(th.text_muted)
                             .text_size(px(12.))
                             .child(if running { format!("Đang tìm trong \"{root}\"…") } else { format!("Từ \"{root}\"") }),
@@ -2281,57 +2328,8 @@ fn tag_entries(tag: &str) -> Vec<Entry> {
         .collect()
 }
 
-/// Luồng tìm kiếm: duyệt cây thư mục, gửi kết quả theo lô.
-fn search_worker(
-    root: PathBuf,
-    query: String,
-    show_hidden: bool,
-    cancel: Arc<AtomicBool>,
-    tx: mpsc::UnboundedSender<Vec<Entry>>,
-) {
-    let mut batch = Vec::new();
-    let mut last = Instant::now();
-    let mut stack = vec![root];
-    let mut total = 0usize;
-    while let Some(dir) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !show_hidden && name.starts_with('.') {
-                continue;
-            }
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                stack.push(e.path());
-            }
-            if name.to_lowercase().contains(&query) {
-                if let Some(mut entry) = fsmodel::make_entry(e.path(), name) {
-                    entry.extra = Some(fsmodel::parent_label(&entry.path).into());
-                    batch.push(entry);
-                    total += 1;
-                }
-            }
-        }
-        if !batch.is_empty() && (batch.len() >= 500 || last.elapsed() > Duration::from_millis(150)) {
-            if tx.unbounded_send(std::mem::take(&mut batch)).is_err() {
-                return;
-            }
-            last = Instant::now();
-        }
-        if total > 50_000 {
-            break;
-        }
-    }
-    if !batch.is_empty() {
-        let _ = tx.unbounded_send(batch);
-    }
-}
-
 /// Bỏ dấu tiếng Việt của một chữ thường ("ằ" → 'a', "đ" → 'd').
-fn fold_vi(c: char) -> char {
+pub(crate) fn fold_vi(c: char) -> char {
     const GROUPS: [(&str, char); 7] = [
         ("àáảãạăằắẳẵặâầấẩẫậ", 'a'),
         ("èéẻẽẹêềếểễệ", 'e'),

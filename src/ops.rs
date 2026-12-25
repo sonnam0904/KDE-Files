@@ -305,6 +305,18 @@ pub fn transfer(
     cancel: &AtomicBool,
     prog: &Progress,
 ) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+    transfer_with(kind, sources, dest_dir, &|_| policy, cancel, prog)
+}
+
+/// Như `transfer`, nhưng cách xử lý trùng tên được chọn riêng cho từng mục nguồn.
+pub fn transfer_with(
+    kind: TransferKind,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    policy_for: &dyn Fn(&Path) -> ConflictPolicy,
+    cancel: &AtomicBool,
+    prog: &Progress,
+) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
     let mut done = Vec::new();
     let mut errors = Vec::new();
     if kind != TransferKind::Copy {
@@ -323,7 +335,7 @@ pub fn transfer(
             continue;
         }
         if fs::symlink_metadata(&dest).is_ok() {
-            match policy {
+            match policy_for(src) {
                 ConflictPolicy::Skip if !same_dir => continue,
                 ConflictPolicy::Overwrite if !same_dir => {
                     if let Err(e) = remove_recursive(&dest) {
@@ -381,6 +393,8 @@ pub enum UndoOp {
     Copy { created: Vec<PathBuf> },
     Move { pairs: Vec<(PathBuf, PathBuf)> },
     Trash { items: Vec<Trashed> },
+    /// Đổi tên hàng loạt: các cặp (cũ, mới).
+    BatchRename { pairs: Vec<(PathBuf, PathBuf)> },
 }
 
 impl UndoOp {
@@ -391,30 +405,118 @@ impl UndoOp {
             UndoOp::Copy { .. } => "Hoàn tác: Sao chép",
             UndoOp::Move { .. } => "Hoàn tác: Di chuyển",
             UndoOp::Trash { .. } => "Hoàn tác: Chuyển vào Thùng rác",
+            UndoOp::BatchRename { .. } => "Hoàn tác: Đổi tên hàng loạt",
         }
     }
 
-    pub fn undo(&self) -> Result<(), String> {
+    /// Hoàn tác; trả về thao tác "làm lại" tương ứng.
+    pub fn undo(&self) -> Result<RedoOp, String> {
         match self {
-            UndoOp::Rename { from, to } => fs::rename(to, from).map_err(|e| e.to_string()),
-            UndoOp::Create { path } => move_to_trash(path).map(|_| ()),
+            UndoOp::Rename { from, to } => {
+                fs::rename(to, from).map_err(|e| e.to_string())?;
+                Ok(RedoOp::Rename { from: from.clone(), to: to.clone() })
+            }
+            UndoOp::Create { path } => {
+                let t = move_to_trash(path)?;
+                Ok(RedoOp::Untrash { items: vec![t], op: Box::new(self.clone()) })
+            }
             UndoOp::Copy { created } => {
+                let mut items = Vec::new();
                 for p in created {
-                    move_to_trash(p)?;
+                    items.push(move_to_trash(p)?);
                 }
-                Ok(())
+                Ok(RedoOp::Untrash { items, op: Box::new(self.clone()) })
             }
             UndoOp::Move { pairs } => {
                 for (src, dst) in pairs.iter().rev() {
                     move_path(dst, src)?;
                 }
-                Ok(())
+                Ok(RedoOp::Move { pairs: pairs.clone() })
             }
             UndoOp::Trash { items } => {
                 for t in items {
                     undo_trash(t)?;
                 }
-                Ok(())
+                Ok(RedoOp::Trash { paths: items.iter().map(|t| t.original.clone()).collect() })
+            }
+            UndoOp::BatchRename { pairs } => {
+                let back: Vec<(PathBuf, PathBuf)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+                crate::rename::apply_pairs(&back)?;
+                for (from, to) in &back {
+                    crate::tags::path_moved(from, to);
+                }
+                Ok(RedoOp::BatchRename { pairs: pairs.clone() })
+            }
+        }
+    }
+}
+
+/// Thao tác "làm lại" (Ctrl+Shift+Z) sinh ra khi hoàn tác.
+#[derive(Clone, Debug)]
+pub enum RedoOp {
+    Rename { from: PathBuf, to: PathBuf },
+    /// Đưa các mục vừa bị hoàn tác (đang nằm trong Thùng rác) về chỗ cũ.
+    Untrash { items: Vec<Trashed>, op: Box<UndoOp> },
+    Move { pairs: Vec<(PathBuf, PathBuf)> },
+    Trash { paths: Vec<PathBuf> },
+    BatchRename { pairs: Vec<(PathBuf, PathBuf)> },
+}
+
+impl RedoOp {
+    pub fn label(&self) -> &'static str {
+        match self {
+            RedoOp::Rename { .. } => "Làm lại: Đổi tên",
+            RedoOp::Untrash { op, .. } => match **op {
+                UndoOp::Create { .. } => "Làm lại: Tạo mới",
+                _ => "Làm lại: Sao chép",
+            },
+            RedoOp::Move { .. } => "Làm lại: Di chuyển",
+            RedoOp::Trash { .. } => "Làm lại: Chuyển vào Thùng rác",
+            RedoOp::BatchRename { .. } => "Làm lại: Đổi tên hàng loạt",
+        }
+    }
+
+    /// Làm lại; trả về thao tác hoàn tác tương ứng.
+    pub fn redo(&self) -> Result<UndoOp, String> {
+        match self {
+            RedoOp::Rename { from, to } => {
+                if fs::symlink_metadata(to).is_ok() {
+                    return Err("Tên đích đã tồn tại".into());
+                }
+                fs::rename(from, to).map_err(|e| e.to_string())?;
+                Ok(UndoOp::Rename { from: from.clone(), to: to.clone() })
+            }
+            RedoOp::Untrash { items, op } => {
+                for t in items {
+                    if fs::symlink_metadata(&t.original).is_ok() {
+                        return Err(format!("\"{}\" đã tồn tại", t.original.display()));
+                    }
+                    undo_trash(t)?;
+                }
+                Ok((**op).clone())
+            }
+            RedoOp::Move { pairs } => {
+                for (src, dst) in pairs {
+                    if fs::symlink_metadata(dst).is_ok() {
+                        return Err(format!("\"{}\" đã tồn tại", dst.display()));
+                    }
+                    move_path(src, dst)?;
+                }
+                Ok(UndoOp::Move { pairs: pairs.clone() })
+            }
+            RedoOp::Trash { paths } => {
+                let mut items = Vec::new();
+                for p in paths {
+                    items.push(move_to_trash(p)?);
+                }
+                Ok(UndoOp::Trash { items })
+            }
+            RedoOp::BatchRename { pairs } => {
+                crate::rename::apply_pairs(pairs)?;
+                for (from, to) in pairs {
+                    crate::tags::path_moved(from, to);
+                }
+                Ok(UndoOp::BatchRename { pairs: pairs.clone() })
             }
         }
     }
@@ -610,8 +712,26 @@ const FILE_MANAGERS: &[&str] = &[
 
 /// Ứng dụng mặc định của loại MIME này là một trình quản lý file?
 pub fn default_is_file_manager(mime: &str) -> bool {
-    let idx = APPS.get_or_init(build_index);
-    idx.defaults.get(mime).is_some_and(|d| FILE_MANAGERS.contains(&d.as_str()))
+    default_for(mime).is_some_and(|d| FILE_MANAGERS.contains(&d.as_str()))
+}
+
+/// Ứng dụng mặc định người dùng vừa đặt trong phiên này (chỉ mục `APPS` chỉ dựng một lần).
+static DEFAULT_OVERRIDES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn default_for(mime: &str) -> Option<String> {
+    if let Some((_, id)) = DEFAULT_OVERRIDES.lock().ok()?.iter().rev().find(|(m, _)| m == mime) {
+        return Some(id.clone());
+    }
+    APPS.get_or_init(build_index).defaults.get(mime).cloned()
+}
+
+/// Đặt `app` làm ứng dụng mặc định của loại MIME (ghi `mimeapps.list`).
+pub fn set_default_app(mime: &str, app: &AppInfo) -> Result<(), String> {
+    crate::defaults::set_default_app(mime, &app.id)?;
+    if let Ok(mut o) = DEFAULT_OVERRIDES.lock() {
+        o.push((mime.to_string(), app.id.clone()));
+    }
+    Ok(())
 }
 
 /// Khởi tạo chỉ mục ứng dụng trên luồng nền (gọi lúc khởi động).
@@ -634,8 +754,8 @@ pub fn apps_for_mime(mime: &str, parent: Option<&str>) -> Vec<Arc<AppInfo>> {
             }
         }
     }
-    if let Some(def) = idx.defaults.get(mime) {
-        if let Some(pos) = v.iter().position(|a| &a.id == def) {
+    if let Some(def) = default_for(mime) {
+        if let Some(pos) = v.iter().position(|a| a.id == def) {
             let a = v.remove(pos);
             v.insert(0, a);
         }
@@ -775,11 +895,24 @@ mod tests {
         let (done3, _) = transfer(TransferKind::Copy, &[src.join("a.txt")], &dst, ConflictPolicy::Skip, &cancel, &prog);
         assert!(done3.is_empty());
 
+        // Chọn riêng từng mục: a.txt ghi đè, sub bỏ qua.
+        fs::write(src.join("a.txt"), b"moi hon").unwrap();
+        let pick = |p: &Path| if p.ends_with("a.txt") { ConflictPolicy::Overwrite } else { ConflictPolicy::Skip };
+        let (done4, e4) = transfer_with(TransferKind::Copy, &[src.join("a.txt"), src.join("sub")], &dst, &pick, &cancel, &prog);
+        assert!(e4.is_empty(), "{e4:?}");
+        assert_eq!(done4, vec![(src.join("a.txt"), dst.join("a.txt"))]);
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"moi hon");
+
         // Di chuyển + hoàn tác.
         let (moved, _) = transfer(TransferKind::Move, &[src.join("a.txt")], &d, ConflictPolicy::Rename, &cancel, &prog);
         assert!(d.join("a.txt").exists() && !src.join("a.txt").exists());
-        UndoOp::Move { pairs: moved }.undo().unwrap();
+        let redo = UndoOp::Move { pairs: moved }.undo().unwrap();
         assert!(src.join("a.txt").exists());
+        // Làm lại rồi hoàn tác lần nữa.
+        let undo2 = redo.redo().unwrap();
+        assert!(d.join("a.txt").exists() && !src.join("a.txt").exists());
+        undo2.undo().unwrap();
+        assert!(src.join("a.txt").exists() && !d.join("a.txt").exists());
 
         // Không cho chép thư mục vào chính nó.
         let (_, e) = transfer(TransferKind::Copy, &[src.clone()], &src.join("sub"), ConflictPolicy::Rename, &cancel, &prog);

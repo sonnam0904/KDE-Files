@@ -37,12 +37,16 @@
 
 - **Giao diện Dolphin:** 3 chế độ xem (Biểu tượng, Thu gọn, Chi tiết), zoom bằng <kbd>Ctrl</kbd>+cuộn chuột, breadcrumb, nhiều thẻ, chia đôi khung, giao diện flat sáng/tối với font Inter và bộ icon riêng.
 - **Panel Địa điểm:** thư mục người dùng, Thùng rác, ổ đĩa kèm thanh mức sử dụng, đánh dấu, mục Thẻ.
-- **Thao tác file:** cắt/sao chép/dán (dán qua lại với Dolphin, Nautilus), đổi tên tại chỗ, Thùng rác, hoàn tác, kéo-thả (cả sang ứng dụng khác: trình duyệt, Telegram, VS Code… trên X11), tìm kiếm, lọc.
-- **Git:** biểu tượng trạng thái trên file, nhánh ở thanh trạng thái, commit/push/pull/diff/log ngay trong menu chuột phải.
+- **Thao tác file:** cắt/sao chép/dán (dán qua lại với Dolphin, Nautilus), đổi tên tại chỗ, đổi tên hàng loạt (tìm/thay hoặc mẫu đánh số), Thùng rác, hoàn tác / làm lại, chọn cách xử lý trùng tên cho từng file, kéo-thả (cả sang ứng dụng khác: trình duyệt, Telegram, VS Code… trên X11), tìm kiếm (không dấu, trong nội dung file, lọc theo loại / ngày / cỡ), lọc.
+- **Git:** biểu tượng trạng thái trên file, nhánh ở thanh trạng thái, commit/push/pull/diff/log và clone kho mới ngay trong menu chuột phải.
 - **Nén / giải nén:** ZIP, TAR.GZ, TAR.XZ, TAR.ZST, 7Z.
 - **Gán thẻ:** dùng chung thẻ với Dolphin.
 - **Chia sẻ:** Email, Telegram, KDE Connect, Bluetooth.
-- **Khác:** mở bằng ứng dụng, mở Terminal, thumbnail ảnh, panel Thông tin, Thuộc tính.
+- **Thuộc tính:** xem và sửa phân quyền (đọc/ghi/chạy cho chủ sở hữu, nhóm, người khác; áp dụng cả thư mục con).
+- **Xem nhanh:** nhấn phím cách để xem ảnh / văn bản, mũi tên để chuyển file.
+- **Ổ đĩa & mạng:** gắn phân vùng chưa mount, kết nối máy chủ SFTP / SMB / FTP / WebDAV (qua GVfs), phân tích dung lượng thư mục.
+- **Tự cập nhật:** mỗi ngày hỏi GitHub một lần lúc mở ứng dụng; có bản mới thì hiện nút "Cập nhật" ở thanh trạng thái, bấm để tải, cài và khởi động lại (tắt được ở ☰ → Công cụ; kiểm tra bằng dòng lệnh: `kde-files --check-update`).
+- **Khác:** mở bằng ứng dụng và đặt ứng dụng mặc định, mở Terminal, thumbnail ảnh, panel Thông tin.
 
 ## Cài đặt
 
