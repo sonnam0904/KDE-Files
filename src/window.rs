@@ -286,6 +286,8 @@ pub enum Cmd {
     Quit,
     Open,
     OpenWith(Arc<AppInfo>),
+    /// Chạy một chương trình (trực tiếp / trong terminal / bằng Wine).
+    Run(PathBuf, ops::RunVia),
     /// Đặt ứng dụng mặc định cho loại MIME.
     SetDefaultApp(String, Arc<AppInfo>),
     /// Bật/tắt một bit quyền trong hộp Thuộc tính.
@@ -1068,6 +1070,7 @@ impl MainWindow {
                 }
                 pane.update(cx, |p, cx| p.activate_selection(cx))
             }
+            Cmd::Run(path, via) => pane.update(cx, |p, cx| p.run_program(path, via, cx)),
             Cmd::OpenWith(app) => {
                 let files = pane.read(cx).selected_paths();
                 if let Err(e) = ops::launch_app(&app, &files) {
@@ -2089,7 +2092,18 @@ impl MainWindow {
             let first = sel[0];
             let apps = ops::apps_for_mime(first.mime.name, first.mime.parent);
             let th = theme(cx).icon_theme;
-            if let Some(def) = apps.first() {
+            let kind = if n == 1 { ops::exec_kind(&first.path) } else { None };
+            let runnable = matches!(kind, Some(ops::ExecKind::Native | ops::ExecKind::Script)) && ops::can_execute(&first.path);
+            if runnable {
+                let path = first.path.clone();
+                v.push(MenuItem::new("Chạy", Some("system-run"), Cmd::Run(path.clone(), ops::RunVia::Direct), cx));
+                v.push(MenuItem::new("Chạy trong Terminal", Some("utilities-terminal"), Cmd::Run(path, ops::RunVia::Terminal), cx));
+            } else if kind == Some(ops::ExecKind::Windows) && ops::has_wine() {
+                v.push(MenuItem::new("Chạy bằng Wine", Some("system-run"), Cmd::Run(first.path.clone(), ops::RunVia::Wine), cx));
+            }
+            if runnable && apps.is_empty() {
+                // Đã có "Chạy", không cần thêm "Mở".
+            } else if let Some(def) = apps.first() {
                 let icon = icons::lookup(th, &def.icon, 16).unwrap_or_default();
                 v.push(MenuItem::new(format!("Mở bằng {}", def.name), None, Cmd::OpenWith(def.clone()), cx).icon_path(icon));
             } else {

@@ -533,6 +533,154 @@ pub fn open_default(path: &Path) -> Result<(), String> {
     spawn_detached(crate::sys::open_command(path))
 }
 
+/// File chạy được, nhận diện theo nội dung (không theo đuôi).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExecKind {
+    /// Chương trình Linux (ELF), gồm cả AppImage.
+    Native,
+    /// Văn bản có dòng `#!`.
+    Script,
+    /// Chương trình Windows (.exe).
+    Windows,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunVia {
+    Direct,
+    Terminal,
+    Wine,
+}
+
+/// Loại chương trình của `path`, `None` nếu không phải (hoặc không phải Linux: để hệ điều hành tự mở).
+pub fn exec_kind(path: &Path) -> Option<ExecKind> {
+    use std::io::Read;
+    if !cfg!(target_os = "linux") || !path.is_file() {
+        return None;
+    }
+    let mut h = Vec::new();
+    std::fs::File::open(path).ok()?.take(20).read_to_end(&mut h).ok()?;
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    if h.starts_with(b"\x7fELF") && h.len() >= 18 {
+        let ty = if h[5] == 2 { u16::from_be_bytes([h[16], h[17]]) } else { u16::from_le_bytes([h[16], h[17]]) };
+        // 2 = chương trình; 3 = PIE hoặc thư viện .so; còn lại là file .o, core dump.
+        let lib = name.ends_with(".so") || name.contains(".so.");
+        return (ty == 2 || (ty == 3 && !lib)).then_some(ExecKind::Native);
+    }
+    if h.starts_with(b"#!") {
+        return Some(ExecKind::Script);
+    }
+    (h.starts_with(b"MZ") && name.ends_with(".exe")).then_some(ExecKind::Windows)
+}
+
+/// Người dùng hiện tại có quyền chạy file này?
+pub fn can_execute(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+pub fn has_wine() -> bool {
+    which("wine")
+}
+
+/// Chạy `cmd` tách rời và chờ tối đa 3 giây: `Some(mã thoát)` nếu nó đã kết thúc trong lúc đó.
+/// Gọi ở luồng nền.
+fn spawn_watched(mut cmd: Command) -> Result<Option<std::process::ExitStatus>, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(3) {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            return Ok(Some(st));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Vẫn đang chạy: để một luồng chờ nốt, tránh tiến trình zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(None)
+}
+
+/// Chạy chương trình trong thư mục chứa nó. `Ok(Some(..))` = lời nhắn cần hiện. Gọi ở luồng nền.
+pub fn run_program(path: &Path, via: RunVia) -> Result<Option<String>, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let mut c = match via {
+        RunVia::Direct => Command::new(path),
+        RunVia::Wine => {
+            let mut c = Command::new("wine");
+            c.arg(path);
+            c
+        }
+        RunVia::Terminal => {
+            let (term, flag) = [("x-terminal-emulator", "-e"), ("konsole", "-e"), ("gnome-terminal", "--"), ("kitty", "--"), ("alacritty", "-e"), ("xterm", "-e")]
+                .into_iter()
+                .find(|(t, _)| which(t))
+                .ok_or("Không tìm thấy trình giả lập terminal")?;
+            let mut c = Command::new(term);
+            // Giữ cửa sổ lại để đọc được kết quả.
+            c.arg(flag)
+                .args(["sh", "-c", "\"$0\"; printf '\\n[Mã thoát %s] Nhấn Enter để đóng… ' \"$?\"; read -r _"])
+                .arg(path);
+            c
+        }
+    };
+    if let Some(dir) = path.parent() {
+        c.current_dir(dir);
+    }
+    let st = spawn_watched(c).map_err(|e| format!("Không chạy được \"{name}\": {e}"))?;
+    match st {
+        None => Ok(None),
+        Some(_) if via == RunVia::Terminal => Ok(None),
+        Some(s) if s.success() => Ok((via == RunVia::Direct)
+            .then(|| format!("\"{name}\" đã chạy xong. Nếu đây là chương trình dòng lệnh, chọn \"Chạy trong Terminal\" ở menu chuột phải để xem kết quả."))),
+        Some(s) => {
+            let why = s.code().map(|c| format!("mã lỗi {c}")).unwrap_or_else(|| "bị dừng đột ngột".into());
+            let tip = if via == RunVia::Direct { " Chọn \"Chạy trong Terminal\" ở menu chuột phải để xem lỗi." } else { "" };
+            Err(format!("\"{name}\" thoát ngay sau khi chạy ({why}).{tip}"))
+        }
+    }
+}
+
+/// Mở file khi nhấp đúp: chương trình thì chạy, còn lại giao cho ứng dụng mặc định.
+/// `Ok(Some(..))` = lời nhắn cần hiện. Có thể chờ tới 3 giây → gọi ở luồng nền.
+pub fn open_or_run(path: &Path, mime: &str) -> Result<Option<String>, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    match exec_kind(path) {
+        Some(ExecKind::Native) if can_execute(path) => return run_program(path, RunVia::Direct),
+        Some(ExecKind::Native) => {
+            return Err(format!("\"{name}\" là chương trình nhưng chưa có quyền chạy. Mở Thuộc tính, tích \"Chạy\" cho chủ sở hữu rồi áp dụng."));
+        }
+        Some(ExecKind::Windows) => {
+            // Các tên MIME khác nhau của cùng loại .exe.
+            for m in [mime, "application/vnd.microsoft.portable-executable", "application/x-ms-dos-executable", "application/x-msdownload"] {
+                if let Some(app) = apps_for_mime(m, None).first() {
+                    return launch_app(app, &[path.to_path_buf()]).map(|_| None);
+                }
+            }
+            if has_wine() {
+                return run_program(path, RunVia::Wine);
+            }
+            return Err(format!("\"{name}\" là chương trình Windows. Cần cài Wine hoặc Bottles để chạy."));
+        }
+        _ => {}
+    }
+    match spawn_watched(crate::sys::open_command(path))? {
+        // `explorer` trên Windows trả mã khác 0 cả khi mở được.
+        Some(s) if !s.success() && !cfg!(windows) => {
+            Err(format!("Không có ứng dụng nào mở được \"{name}\". Chọn ứng dụng ở menu chuột phải → Mở bằng, nếu có."))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn which(bin: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
@@ -1071,6 +1219,38 @@ mod copy_bench {
         let _ = remove_recursive(dst);
         unsafe { libc::sync() };
         secs
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_and_runs_programs() {
+        let d = std::env::temp_dir().join(format!("kdefiles-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let elf = |ty: u8| {
+            let mut v = b"\x7fELF\x02\x01\x01".to_vec();
+            v.resize(16, 0);
+            v.extend([ty, 0, 62, 0]);
+            v
+        };
+        let put = |n: &str, b: &[u8]| {
+            std::fs::write(d.join(n), b).unwrap();
+            d.join(n)
+        };
+        assert_eq!(exec_kind(&put("app", &elf(2))), Some(ExecKind::Native));
+        assert_eq!(exec_kind(&put("pie", &elf(3))), Some(ExecKind::Native));
+        assert_eq!(exec_kind(&put("lib.so.1", &elf(3))), None);
+        assert_eq!(exec_kind(&put("a.o", &elf(1))), None);
+        assert_eq!(exec_kind(&put("a.exe", b"MZ\x90\x00")), Some(ExecKind::Windows));
+        assert_eq!(exec_kind(&put("a.txt", b"xin chao")), None);
+        // Chưa có quyền chạy → báo lỗi thay vì im lặng.
+        assert!(open_or_run(&d.join("app"), "").unwrap_err().contains("quyền chạy"));
+        // Chương trình thật: chạy xong và chạy lỗi.
+        std::fs::copy("/bin/true", d.join("ok")).unwrap();
+        std::fs::copy("/bin/false", d.join("hong")).unwrap();
+        assert!(open_or_run(&d.join("ok"), "").unwrap().is_some());
+        assert!(open_or_run(&d.join("hong"), "").unwrap_err().contains("mã lỗi 1"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

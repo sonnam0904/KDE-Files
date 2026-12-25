@@ -302,9 +302,7 @@ impl Pane {
         }
         if !path.is_dir() {
             if path.exists() {
-                if let Err(e) = ops::open_default(&path) {
-                    self.show_message(e, true, cx);
-                }
+                self.open_file(path, "", cx);
             } else {
                 self.show_message(format!("Không tìm thấy \"{}\"", path.display()), true, cx);
             }
@@ -1045,9 +1043,28 @@ impl Pane {
     fn open_file(&mut self, path: PathBuf, mime: &str, cx: &mut Context<Self>) {
         if crate::archive::is_archive(mime) && ops::default_is_file_manager(mime) {
             cx.emit(PaneEvent::Extract { path, mime: mime.to_string() });
-        } else if let Err(err) = ops::open_default(&path) {
-            self.show_message(err, true, cx);
+        } else {
+            let mime = mime.to_string();
+            self.report_launch(cx.background_executor().spawn(async move { ops::open_or_run(&path, &mime) }), cx);
         }
+    }
+
+    /// Chạy chương trình theo cách người dùng chọn ở menu.
+    pub fn run_program(&mut self, path: PathBuf, via: ops::RunVia, cx: &mut Context<Self>) {
+        self.report_launch(cx.background_executor().spawn(async move { ops::run_program(&path, via) }), cx);
+    }
+
+    /// Hiện lời nhắn / lỗi của việc mở file khi có kết quả.
+    fn report_launch(&mut self, task: Task<Result<Option<String>, String>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let (msg, error) = match task.await {
+                Ok(None) => return,
+                Ok(Some(m)) => (m, false),
+                Err(e) => (e, true),
+            };
+            let _ = this.update(cx, |this, cx| this.show_message(msg, error, cx));
+        })
+        .detach();
     }
 
     pub fn activate_selection(&mut self, cx: &mut Context<Self>) {
