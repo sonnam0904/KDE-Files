@@ -141,6 +141,11 @@ pub fn is_default() -> bool {
     false
 }
 
+/// Người dùng đã đặt làm mặc định và vẫn giữ mục tự chạy nền (do KDE Files tạo)?
+pub fn background_enabled() -> bool {
+    cfg!(target_os = "linux") && std::fs::read_to_string(autostart_path()).is_ok_and(|t| t.contains(MARK))
+}
+
 // ───────────────────────── Sao lưu ─────────────────────────
 
 #[derive(Default)]
@@ -337,7 +342,7 @@ pub fn unset_default() -> Result<Vec<String>, String> {
 
 /// Tên process đang giữ `org.freedesktop.FileManager1` trên session bus.
 #[cfg(target_os = "linux")]
-fn dbus_owner_comm() -> Option<String> {
+pub fn dbus_owner_comm() -> Option<String> {
     let conn = zbus::blocking::Connection::session().ok()?;
     let proxy = zbus::blocking::fdo::DBusProxy::new(&conn).ok()?;
     let name = zbus::names::BusName::try_from("org.freedesktop.FileManager1").ok()?;
@@ -346,7 +351,7 @@ fn dbus_owner_comm() -> Option<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn dbus_owner_comm() -> Option<String> {
+pub fn dbus_owner_comm() -> Option<String> {
     None
 }
 

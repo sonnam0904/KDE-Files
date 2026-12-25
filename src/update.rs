@@ -336,13 +336,19 @@ fn pkexec(cmd: &mut Command) -> Result<(), String> {
     }
 }
 
+/// File chạy hiện tại, kể cả khi nó vừa bị bản mới thay chỗ.
+pub fn installed_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // current_exe có thể mang hậu tố " (deleted)" sau khi file bị thay: bỏ đi.
+    let exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)").to_string());
+    Some(if exe.extension().is_some_and(|e| e == "old") { exe.with_extension("") } else { exe })
+}
+
 /// Chạy lại KDE Files (tại `dir`) ngay sau khi tiến trình hiện tại thoát.
 #[cfg(unix)]
 pub fn spawn_after_exit(dir: &Path) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    // current_exe có thể mang hậu tố " (deleted)" sau khi file bị thay: bỏ đi.
-    let exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)").to_string());
-    let exe = if exe.extension().is_some_and(|e| e == "old") { exe.with_extension("") } else { exe };
+    let exe = installed_exe().ok_or("Không tìm thấy file chạy của KDE Files")?;
+    crate::single::keep_dbus_name();
     Command::new("sh")
         .arg("-c")
         .arg(r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec "$2" "$3""#)

@@ -88,7 +88,7 @@ Lệnh này, cho riêng người dùng hiện tại:
 Nếu Nautilus đang chạy, nó vẫn giữ "Mở thư mục chứa" tới khi thoát — chạy `nautilus -q` (đóng các cửa sổ Nautilus) hoặc đăng nhập lại.
 Chế độ chạy nền cần phiên X11; trên Wayland mọi thứ khác vẫn hoạt động.
 
-Hoàn tác (khôi phục đúng thiết lập trước đó): `kde-files --unset-default`. Thoát hẳn tiến trình chạy nền: `kde-files --quit`.
+Hoàn tác (khôi phục đúng thiết lập trước đó): `kde-files --unset-default`. Thoát hẳn tiến trình chạy nền: `kde-files --quit`; khởi động lại (vd. sau khi tự build bản mới): `kde-files --restart`.
 
 ## Phím tắt
 

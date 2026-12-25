@@ -8,6 +8,7 @@
 //!   khởi tạo GPUI (~100 ms) lẫn tạo cửa sổ/GPU (~120 ms).
 //!   GPUI trên Linux tự dừng vòng lặp sự kiện khi cửa sổ cuối bị đóng, nên phải ẩn chứ không đóng.
 //! - `kde-files --quit`: thoát hẳn instance đang chạy nền.
+//! - `kde-files --restart`: thay instance đang chạy, giữ tên D-Bus trong lúc chuyển.
 //! - `kde-files --daemon`: khởi động không mở cửa sổ và luôn chạy nền (autostart lúc đăng nhập), để
 //!   giữ tên D-Bus `org.freedesktop.FileManager1` — "Mở thư mục chứa" của Firefox/Chrome/VS Code
 //!   gọi tới đây thay vì Nautilus.
@@ -268,6 +269,10 @@ pub fn quit(cx: &mut App) {
 
 pub use ipc::{instance_running, listen, try_forward};
 pub use dbus::serve as serve_dbus;
+pub use dbus::{hold as hold_dbus_name, keep as keep_dbus_name};
+
+/// Cờ nội bộ: tiến trình phụ giữ tên D-Bus trong lúc khởi động lại.
+pub const HOLD_NAME_ARG: &str = "--hold-dbus-name";
 
 #[cfg(unix)]
 mod ipc {
@@ -487,10 +492,59 @@ mod dbus {
             }
         });
     }
+
+    /// Gọi trước khi thoát để khởi động lại: nếu KDE Files đang giữ tên thì chuyển tên sang một tiến
+    /// trình phụ. Không có nó, Nautilus đang xếp hàng sẽ nhận tên ngay khi ta thoát và không trả lại.
+    pub fn keep() {
+        use std::io::Read;
+        if crate::defaults::dbus_owner_comm().as_deref() != Some("kde-files") {
+            return;
+        }
+        let Some(exe) = crate::update::installed_exe() else { return };
+        let mut c = std::process::Command::new(exe);
+        c.arg(super::HOLD_NAME_ARG)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        let Ok(mut child) = c.spawn() else { return };
+        let Some(mut out) = child.stdout.take() else { return };
+        // Tiến trình phụ in một byte khi đã giữ được tên; chờ tối đa 2 giây.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = out.read(&mut [0u8; 1]);
+            let _ = tx.send(());
+            let _ = child.wait();
+        });
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
+
+    /// Thân của tiến trình phụ: giữ tên tới khi instance mới thay thế, tối đa 20 giây.
+    pub fn hold() {
+        use std::io::Write;
+        let Ok(conn) = zbus::blocking::Connection::session() else { return };
+        let flags = RequestNameFlags::AllowReplacement | RequestNameFlags::ReplaceExisting;
+        if !matches!(conn.request_name_with_flags(NAME, flags), Ok(zbus::fdo::RequestNameReply::PrimaryOwner)) {
+            return;
+        }
+        let mut out = std::io::stdout();
+        let _ = out.write_all(b"1").and_then(|_| out.flush());
+        let (Ok(proxy), Ok(name)) = (zbus::blocking::fdo::DBusProxy::new(&conn), zbus::names::BusName::try_from(NAME)) else { return };
+        let me = conn.unique_name().map(|n| n.to_string());
+        let t = std::time::Instant::now();
+        while t.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if proxy.get_name_owner(name.clone()).ok().map(|n| n.to_string()) != me {
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod dbus {
+    pub fn keep() {}
+    pub fn hold() {}
     pub fn serve(_: futures::channel::mpsc::UnboundedSender<super::Request>) {}
 }
 

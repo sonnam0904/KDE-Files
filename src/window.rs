@@ -1051,6 +1051,9 @@ impl MainWindow {
                 self._tasks.push(cx.spawn(async move |this, cx| {
                     let result = task.await;
                     let _ = this.update(cx, |this, cx| {
+                        if set && result.is_ok() && crate::single::supported() {
+                            crate::single::set_daemon(); // ở lại nền ngay từ bây giờ
+                        }
                         this.dialog = Some(match result {
                             Ok(lines) => Dialog::Text { title: title.into(), body: lines.join("\n") },
                             Err(e) => Dialog::Text { title: format!("{title} — lỗi"), body: e },

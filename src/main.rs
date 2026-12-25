@@ -58,6 +58,10 @@ fn main() {
     if args.iter().any(|a| a == "--check-update") {
         std::process::exit(update::cli_check());
     }
+    if args.iter().any(|a| a == single::HOLD_NAME_ARG) {
+        single::hold_dbus_name();
+        return;
+    }
     let set_default = args.iter().any(|a| a == "--set-default");
     if set_default || args.iter().any(|a| a == "--unset-default") {
         std::process::exit(run_default_command(set_default));
@@ -73,6 +77,10 @@ fn main() {
         .map(|p| if p.is_file() { p.parent().map(PathBuf::from).unwrap_or(p) } else { p })
         .filter(|p| p.is_dir())
         .unwrap_or_else(places::home_dir);
+
+    if args.iter().any(|a| a == "--restart") {
+        std::process::exit(restart(&start));
+    }
 
     // Đã có instance đang chạy (kể cả chạy nền): giao việc cho nó rồi thoát, không khởi tạo GPUI.
     // `--daemon` mà đã có instance thì không làm gì.
@@ -93,6 +101,10 @@ fn main() {
         if requests.is_none() {
             return;
         }
+        single::set_daemon();
+    } else if requests.is_some() && defaults::background_enabled() {
+        // Đang là trình quản lý file mặc định: mở tay (vd. sau `--quit`) cũng phải ở lại nền, nếu
+        // không đóng cửa sổ cuối là mất "Mở thư mục chứa".
         single::set_daemon();
     }
     if let Some((tx, _)) = &requests {
@@ -133,6 +145,40 @@ fn main() {
         }
         cx.activate(true);
     });
+}
+
+/// `--restart [thư mục]`: thay instance đang chạy (vd. sau khi cài bản mới) mà không để trình quản
+/// lý file khác chiếm mất "Mở thư mục chứa" trong lúc chuyển.
+fn restart(start: &std::path::Path) -> i32 {
+    if single::instance_running() {
+        single::keep_dbus_name();
+        single::try_forward(&single::Request::Quit);
+        let t = std::time::Instant::now();
+        while single::instance_running() {
+            if t.elapsed() > std::time::Duration::from_secs(8) {
+                eprintln!("Lỗi: KDE Files đang chạy không chịu thoát.");
+                return 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let spawned = std::env::current_exe().and_then(|exe| {
+        let mut c = std::process::Command::new(exe);
+        c.arg(start)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        c.spawn()
+    });
+    match spawned {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("Lỗi: {e}");
+            1
+        }
+    }
 }
 
 /// `--set-default` / `--unset-default`: in báo cáo ra terminal. Đặt mặc định mà chưa có instance nào
