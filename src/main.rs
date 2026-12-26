@@ -24,6 +24,7 @@ mod glyphs;
 mod fsmodel;
 mod git;
 mod icons;
+mod keystore;
 mod mime;
 #[cfg(target_os = "linux")]
 mod net;
@@ -39,6 +40,7 @@ mod single;
 mod sys;
 mod tags;
 mod text_input;
+mod tg;
 mod theme;
 mod thumbs;
 mod ui;
@@ -75,7 +77,7 @@ fn main() {
     let select: Vec<PathBuf> = arg.iter().filter(|p| p.is_file()).cloned().collect();
     let start = arg
         .map(|p| if p.is_file() { p.parent().map(PathBuf::from).unwrap_or(p) } else { p })
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() || tg::is_path(p))
         .unwrap_or_else(places::home_dir);
 
     if args.iter().any(|a| a == "--restart") {

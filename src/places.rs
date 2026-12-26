@@ -176,6 +176,16 @@ pub fn standard_places() -> Vec<Place> {
         usage: None,
         unmounted: false,
     });
+    v.push(Place {
+        label: crate::tg::LABEL.into(),
+        path: crate::tg::root(),
+        icon: "folder-cloud",
+        section: PlaceSection::Remote,
+        removable: false,
+        device: None,
+        usage: None,
+        unmounted: false,
+    });
     v
 }
 

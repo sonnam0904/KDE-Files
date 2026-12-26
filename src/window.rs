@@ -20,7 +20,7 @@ use crate::text_input::{InputEvent, TextInput};
 use crate::fsmodel::{self, SortKey};
 use crate::icons;
 use crate::ops::{self, AppInfo, ConflictPolicy, Progress, TransferKind, UndoOp};
-use crate::pane::{DraggedFiles, Pane, PaneEvent, display_name};
+use crate::pane::{DraggedFiles, Pane, PaneEvent, display_name, server_label};
 use crate::places::{self, Place, PlaceSection};
 use crate::settings::{Settings, ViewMode, ZOOM_MAX};
 use crate::theme::{FONT_FAMILY, FONT_SIZE, Theme, ThemeMode, theme};
@@ -28,6 +28,7 @@ use crate::thumbs;
 use crate::ui;
 
 mod dialogs;
+mod tg_ui;
 use dialogs::{FormKind, FormState, QuickPreview, UsageState};
 
 actions!(
@@ -345,6 +346,16 @@ pub enum Cmd {
     AskDeleteTag(String),
     DeleteTag(String),
     Share(crate::share::Target, Vec<PathBuf>),
+    /// Telegram drive: đăng nhập bằng mã QR.
+    TgSignIn,
+    TgCancelSignIn,
+    TgSignOut,
+    /// Mở hộp nhập mật khẩu xác minh hai bước.
+    TgAskPassword,
+    /// Chọn file (`false`) hoặc thư mục (`true`) để tải lên Telegram drive.
+    TgUpload(bool),
+    /// Tải các mục đang chọn về thư mục cho sẵn (`None` = hỏi thư mục).
+    TgDownload(Option<PathBuf>),
 }
 
 /// Thao tác git từ menu chuột phải.
@@ -683,6 +694,12 @@ impl MainWindow {
             }
             PaneEvent::Undoable(op) => self.push_undo(op.clone()),
             PaneEvent::ReturnFocus => window.focus(&self.focus),
+            PaneEvent::AskConnect => self.run(Cmd::AskConnect, window, cx),
+            PaneEvent::TgAuth => self.tg_restore(cx),
+            PaneEvent::TgSignIn => self.run(Cmd::TgSignIn, window, cx),
+            PaneEvent::TgCancel => self.run(Cmd::TgCancelSignIn, window, cx),
+            PaneEvent::TgPassword => self.run(Cmd::TgAskPassword, window, cx),
+            PaneEvent::TgOpen(path) => self.tg_open(path.clone(), cx),
             PaneEvent::Extract { path, mime } => self.run(Cmd::Extract(path.clone(), mime.clone(), true, true), window, cx),
         }
     }
@@ -738,7 +755,16 @@ impl MainWindow {
     fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         let pane = self.pane();
+        if crate::tg::is_path(&pane.read(cx).path) && tg_ui::unsupported(&cmd) {
+            return self.notify_msg("Thao tác này chưa hỗ trợ trên Telegram drive", cx);
+        }
         match cmd {
+            Cmd::TgSignIn => self.tg_sign_in(window, cx),
+            Cmd::TgCancelSignIn => self.tg_cancel_sign_in(cx),
+            Cmd::TgSignOut => self.tg_sign_out(cx),
+            Cmd::TgAskPassword => self.tg_ask_password(window, cx),
+            Cmd::TgUpload(folders) => self.tg_pick_upload(folders, cx),
+            Cmd::TgDownload(dest) => self.tg_download_selected(dest, cx),
             Cmd::Back => pane.update(cx, |p, cx| p.go_back(cx)),
             Cmd::Forward => pane.update(cx, |p, cx| p.go_forward(cx)),
             Cmd::Up => pane.update(cx, |p, cx| p.go_up(cx)),
@@ -953,7 +979,8 @@ impl MainWindow {
                 if paths.is_empty() {
                     return;
                 }
-                if ops::is_in_trash(&p.path) {
+                // Telegram không có thùng rác: luôn hỏi xác nhận trước khi xoá.
+                if ops::is_in_trash(&p.path) || crate::tg::is_path(&p.path) {
                     self.dialog = Some(Dialog::ConfirmDelete(paths));
                 } else {
                     self.trash_paths(paths, cx);
@@ -1320,6 +1347,13 @@ impl MainWindow {
 
     /// Kiểm tra trùng tên trước; nếu có thì hỏi người dùng.
     fn begin_transfer(&mut self, kind: TransferKind, sources: Vec<PathBuf>, dest: PathBuf, cx: &mut Context<Self>) {
+        // Telegram drive: đích là drive → tải lên; nguồn là drive → tải về thư mục đích.
+        if crate::tg::is_path(&dest) {
+            return self.tg_upload(sources, cx);
+        }
+        if sources.iter().any(|p| crate::tg::is_path(p)) {
+            return self.tg_download(sources, dest, cx);
+        }
         let conflicts = if kind == TransferKind::Link { Vec::new() } else { ops::conflicts(&sources, &dest) };
         if conflicts.is_empty() {
             self.start_transfer(kind, sources, dest, ConflictPolicy::Rename, cx);
@@ -1704,6 +1738,9 @@ impl MainWindow {
     }
 
     fn delete_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.first().is_some_and(|p| crate::tg::is_path(p)) {
+            return self.tg_remove(paths, cx);
+        }
         self.dialog = None;
         let task = cx.background_executor().spawn(async move {
             let in_trash_info = places::data_home().join("Trash/info");
@@ -1767,6 +1804,10 @@ impl MainWindow {
     }
 
     fn drop_files(&mut self, paths: Vec<PathBuf>, dest: PathBuf, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        // Thả vào / kéo từ Telegram drive: luôn là sao chép (tải lên / tải về).
+        if crate::tg::is_path(&dest) || paths.iter().any(|p| crate::tg::is_path(p)) {
+            return self.begin_transfer(TransferKind::Copy, paths, dest, cx);
+        }
         let m = window.modifiers();
         if m.shift && m.control {
             return self.begin_transfer(TransferKind::Link, paths, dest, cx);
@@ -2075,6 +2116,9 @@ impl MainWindow {
     fn item_menu(&self, cx: &App) -> Vec<MenuItem> {
         let pane = self.pane();
         let p = pane.read(cx);
+        if crate::tg::is_path(&p.path) {
+            return self.tg_item_menu(cx);
+        }
         let sel = p.selected_entries();
         let in_trash = ops::is_in_trash(&p.path);
         let n = sel.len();
@@ -2319,6 +2363,9 @@ impl MainWindow {
         let pane = self.pane();
         let p = pane.read(cx);
         let path = p.path.clone();
+        if crate::tg::is_path(&path) {
+            return self.tg_background_menu(cx);
+        }
         if p.tag_view.is_some() {
             return vec![
                 MenuItem::sub("Sắp xếp theo", Some("view-sort"), self.sort_menu(cx), cx),
@@ -2432,7 +2479,7 @@ impl MainWindow {
             .map(|rd| {
                 rd.flatten()
                     .filter(|e| e.path().is_dir())
-                    .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+                    .map(|e| (server_label(&e.path()).unwrap_or_else(|| e.file_name().to_string_lossy().to_string()), e.path()))
                     .filter(|(n, _)| show_hidden || !n.starts_with('.'))
                     .collect()
             })
@@ -2457,6 +2504,9 @@ impl MainWindow {
     }
 
     fn place_menu(&self, place: &Place, cx: &App) -> Vec<MenuItem> {
+        if place.path == crate::tg::root() {
+            return self.tg_place_menu(cx);
+        }
         if let (true, Some(dev)) = (place.unmounted, &place.device) {
             return vec![MenuItem::new("Gắn và mở", Some("drive-harddisk"), Cmd::Mount(dev.clone()), cx)];
         }

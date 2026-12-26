@@ -26,6 +26,7 @@ use crate::ops::{self, UndoOp};
 use crate::places;
 use crate::settings::{Settings, ViewMode, icon_size_for_zoom};
 use crate::text_input::{InputEvent, TextInput};
+use crate::tg;
 use crate::theme::theme;
 use crate::thumbs;
 use crate::ui;
@@ -87,6 +88,18 @@ pub enum PaneEvent {
     ReturnFocus,
     /// Mở file nén mà ứng dụng mặc định là trình quản lý file → giải nén tại chỗ.
     Extract { path: PathBuf, mime: String },
+    /// Bấm nút "Kết nối máy chủ…" trong thư mục Mạng còn trống.
+    AskConnect,
+    /// Telegram drive cần đăng nhập: thử dùng lại phiên đã cất trong kho khoá.
+    TgAuth,
+    /// Bấm "Đăng nhập bằng mã QR".
+    TgSignIn,
+    /// Bấm "Huỷ" khi đang đăng nhập.
+    TgCancel,
+    /// Bấm "Nhập mật khẩu" (xác minh hai bước).
+    TgPassword,
+    /// Bấm đúp một file trên Telegram drive: tải về bộ nhớ đệm rồi mở.
+    TgOpen(PathBuf),
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
@@ -300,7 +313,7 @@ impl Pane {
             self.reload(cx);
             return;
         }
-        if !path.is_dir() {
+        if !tg::is_path(&path) && !path.is_dir() {
             if path.exists() {
                 self.open_file(path, "", cx);
             } else {
@@ -394,6 +407,10 @@ impl Pane {
     }
 
     pub fn go_up(&mut self, cx: &mut Context<Self>) {
+        // Telegram drive là thư mục ảo: không có thư mục cha.
+        if self.path == tg::root() {
+            return;
+        }
         if let Some(parent) = self.path.parent() {
             let parent = parent.to_path_buf();
             self.navigate(parent, cx);
@@ -414,7 +431,7 @@ impl Pane {
         let generation = self.generation;
         let path = self.path.clone();
         self.loading = true;
-        if self.tag_view.is_some() {
+        if self.tag_view.is_some() || tg::is_path(&path) {
             self.watcher = None;
             self.watch_task = None;
         } else if fresh {
@@ -430,6 +447,7 @@ impl Pane {
         let task = cx.background_executor().spawn(async move {
             let listed = match tag {
                 Some(tag) => Ok(tag_entries(&tag)),
+                None if tg::is_path(&path) => tg::list(),
                 None => fsmodel::read_dir(&path).inspect(|entries| {
                     // Chỉ mục thẻ: đọc xattr trên luồng riêng, sau khi danh sách đã có.
                     let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
@@ -459,6 +477,9 @@ impl Pane {
                         cx.background_executor().spawn(async { crate::sys::release_free_memory() }).detach();
                     }
                     Err(e) => {
+                        if e == tg::NEED_SIGN_IN {
+                            cx.emit(PaneEvent::TgAuth);
+                        }
                         this.error = Some(e);
                         this.set_entries(Vec::new(), None, None, cx);
                     }
@@ -1032,6 +1053,8 @@ impl Pane {
         let path = e.path.clone();
         if e.is_dir {
             self.navigate(path, cx);
+        } else if tg::is_path(&path) {
+            cx.emit(PaneEvent::TgOpen(path));
         } else {
             let mime = e.mime.name;
             self.open_file(path, mime, cx);
@@ -1459,7 +1482,7 @@ impl Pane {
     fn item_icon(&self, e: &Entry, size: f32, cx: &mut App) -> AnyElement {
         let base = e.icon(theme(cx).icon_theme, size.round() as u32);
         let mut thumb: Option<AnyElement> = None;
-        if self.show_preview && size >= 32. && e.is_image() {
+        if self.show_preview && size >= 32. && e.is_image() && !tg::is_path(&e.path) {
             if e.mime.name == "image/svg+xml" {
                 thumb = Some(img(e.path.clone()).size(px(size)).object_fit(gpui::ObjectFit::Contain).into_any_element());
             } else if thumbs::supported(e.mime.name) {
@@ -1945,7 +1968,45 @@ impl Pane {
             container = container.child(self.render_details_header(cx));
         }
         if self.visible.is_empty() && !self.loading {
-            let msg = if let Some(t) = &self.tag_view {
+            // Thư mục "Mạng" chưa có máy chủ nào (hoặc GVfs chưa tạo thư mục gốc).
+            let no_servers = self.tag_view.is_none()
+                && self.search.is_none()
+                && self.filter_text.is_empty()
+                && is_network_root(&self.path)
+                && (self.error.is_none() || !self.path.exists());
+            // Telegram drive chưa đăng nhập: lời nhắn, mã QR và nút tuỳ bước đăng nhập.
+            let tg_auth = (tg::is_path(&self.path) && self.error.as_deref() == Some(tg::NEED_SIGN_IN)).then(tg::status);
+            let mut qr = None;
+            let mut actions: Vec<(&'static str, bool, fn() -> PaneEvent)> = Vec::new();
+            let tg_msg = tg_auth.as_ref().map(|st| match st {
+                tg::Status::Qr(url) => {
+                    qr = Some(url.clone());
+                    actions.push(("Huỷ", false, || PaneEvent::TgCancel));
+                    "Mở Telegram trên điện thoại → Cài đặt → Thiết bị → Liên kết thiết bị, rồi quét mã này".to_string()
+                }
+                tg::Status::Connecting => {
+                    actions.push(("Huỷ", false, || PaneEvent::TgCancel));
+                    "Đang kết nối Telegram…".to_string()
+                }
+                tg::Status::Password { .. } => {
+                    actions.push(("Nhập mật khẩu", true, || PaneEvent::TgPassword));
+                    actions.push(("Huỷ", false, || PaneEvent::TgCancel));
+                    "Tài khoản bật xác minh hai bước: cần nhập mật khẩu".to_string()
+                }
+                tg::Status::Unknown | tg::Status::Restoring | tg::Status::Offline(_) => "Đang kiểm tra phiên đăng nhập…".to_string(),
+                tg::Status::SignedOut | tg::Status::SignedIn => {
+                    actions.push(("Đăng nhập bằng mã QR", true, || PaneEvent::TgSignIn));
+                    tg::NEED_SIGN_IN.to_string()
+                }
+            });
+            if no_servers {
+                actions.push(("Kết nối máy chủ…", true, || PaneEvent::AskConnect));
+            }
+            let msg = if let Some(m) = tg_msg {
+                m
+            } else if no_servers {
+                "Chưa kết nối máy chủ nào".into()
+            } else if let Some(t) = &self.tag_view {
                 format!("Chưa có file nào mang thẻ \"{t}\"")
             } else if let Some(e) = &self.error {
                 format!("Không thể mở thư mục: {e}")
@@ -1964,11 +2025,28 @@ impl Pane {
                 div()
                     .flex_1()
                     .flex()
+                    .flex_col()
+                    .gap(px(14.))
                     .items_center()
                     .justify_center()
                     .text_size(px(16.))
                     .text_color(th.text_muted)
-                    .child(msg),
+                    .children(qr.as_deref().and_then(qr_code))
+                    .child(div().max_w(px(460.)).text_center().child(msg))
+                    .when(!actions.is_empty(), |d| {
+                        let mut row = div().flex().gap(px(8.)).text_size(px(crate::theme::FONT_SIZE));
+                        for (i, (label, primary, event)) in actions.into_iter().enumerate() {
+                            let pane = cx.entity().downgrade();
+                            row = row.child(ui::dialog_button(("empty-action", i), label, primary, cx, move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = pane.update(cx, |_, cx| {
+                                    cx.emit(PaneEvent::Activated);
+                                    cx.emit(event());
+                                });
+                            }));
+                        }
+                        d.child(row)
+                    }),
             );
         } else {
             container = container.child(list);
@@ -2018,7 +2096,13 @@ impl Pane {
         }
         let home = places::home_dir();
         let (root, rel): (PathBuf, Vec<PathBuf>) = {
-            let base = if self.path.starts_with(&home) { home.clone() } else { PathBuf::from("/") };
+            let base = if tg::is_path(&self.path) {
+                tg::root()
+            } else if self.path.starts_with(&home) {
+                home.clone()
+            } else {
+                PathBuf::from("/")
+            };
             let mut v = Vec::new();
             let mut p = self.path.as_path();
             while p != base {
@@ -2079,14 +2163,20 @@ impl Pane {
                 )
                 .child("›")
         };
-        let root_label = if root == home { "Nhà".to_string() } else { "/".to_string() };
+        let root_label = if root == home {
+            "Nhà".to_string()
+        } else if root == tg::root() {
+            tg::LABEL.to_string()
+        } else {
+            "/".to_string()
+        };
         let mut row = div().flex().items_center().flex_1().min_w_0().overflow_hidden().gap(px(1.));
         row = row.child(ui::icon(icons::for_folder(th.icon_theme, &root, 16), 16.)).child(div().w(px(3.)));
         row = row.child(crumb(0, root_label, root.clone(), rel.is_empty(), cx));
         let mut prev = root;
         for (i, p) in rel.iter().enumerate() {
             row = row.child(arrow(i, prev.clone(), cx));
-            let label = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let label = server_label(p).or_else(|| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_default();
             row = row.child(crumb(i + 1, label, p.clone(), i + 1 == rel.len(), cx));
             prev = p.clone();
         }
@@ -2297,12 +2387,64 @@ impl Render for Pane {
 
 // ───────────────────────── Tiện ích ─────────────────────────
 
+/// Mã QR (ô đen trên nền trắng, có viền trống) cho `text`; `None` nếu không mã hoá được.
+fn qr_code(text: &str) -> Option<AnyElement> {
+    let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
+    let n = code.size();
+    // Cạnh ô là số nguyên điểm ảnh để các ô liền nhau không hở vạch.
+    let cell = (220 / n).max(2) as f32;
+    let side = px(cell * n as f32);
+    let cells = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for y in 0..n {
+                for x in 0..n {
+                    if code.get_module(x, y) {
+                        let origin = gpui::point(bounds.origin.x + px(cell * x as f32), bounds.origin.y + px(cell * y as f32));
+                        window.paint_quad(gpui::fill(gpui::Bounds::new(origin, gpui::size(px(cell), px(cell))), gpui::black()));
+                    }
+                }
+            }
+        },
+    )
+    .size(side);
+    Some(div().p(px(cell * 4.)).rounded(px(8.)).bg(gpui::white()).child(cells).into_any_element())
+}
+
+/// Tên dễ đọc nếu `p` là gốc của một máy chủ đã kết nối.
+pub fn server_label(p: &Path) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return crate::net::mount_label(p);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = p;
+        None
+    }
+}
+
+/// `p` là thư mục "Mạng" (nơi GVfs gắn các máy chủ)?
+fn is_network_root(p: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return p == crate::net::gvfs_root();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
 pub fn display_name(p: &Path) -> String {
     if p == places::home_dir() {
         return "Nhà".into();
     }
     if p == places::trash_files_dir() {
         return "Thùng rác".into();
+    }
+    if p == Path::new(tg::ROOT) {
+        return tg::LABEL.into();
+    }
+    if let Some(label) = server_label(p) {
+        return label;
     }
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "/".into())
 }

@@ -18,6 +18,58 @@ pub fn gvfs_root() -> PathBuf {
     PathBuf::from("/run/user").join(crate::sys::current_uid().to_string()).join("gvfs")
 }
 
+/// Tên dễ đọc của điểm gắn `path` (thư mục con trực tiếp của `gvfs_root`), ví dụ `son@10.0.0.5`.
+pub fn mount_label(path: &Path) -> Option<String> {
+    if path.parent()? != gvfs_root() {
+        return None;
+    }
+    label_of(path.file_name()?.to_str()?)
+}
+
+/// `sftp:host=10.0.0.5,user=son` → `son@10.0.0.5`; `smb-share:server=nas,share=chung` → `nas/chung`.
+/// `None` nếu tên không theo dạng GVfs có máy chủ.
+fn label_of(name: &str) -> Option<String> {
+    let (_, spec) = name.split_once(':')?;
+    let get = |key: &str| {
+        spec.split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, v)| *k == key && !v.is_empty())
+            .map(|(_, v)| percent_decode(v))
+    };
+    let mut out = get("host").or_else(|| get("server"))?;
+    if let Some(user) = get("user") {
+        out = format!("{user}@{out}");
+    }
+    if let Some(port) = get("port") {
+        out = format!("{out}:{port}");
+    }
+    if let Some(dir) = get("share").or_else(|| get("prefix")) {
+        let dir = dir.trim_matches('/');
+        if !dir.is_empty() {
+            out = format!("{out}/{dir}");
+        }
+    }
+    Some(out)
+}
+
+/// Giải mã `%XX` (GVfs mã hoá ký tự đặc biệt trong tên điểm gắn).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |j: usize| b.get(j).and_then(|c| (*c as char).to_digit(16));
+        if let (b'%', Some(h), Some(l)) = (b[i], hex(i + 1), hex(i + 2)) {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Thêm `sftp://` nếu người dùng chỉ gõ `user@host`; cắt khoảng trắng.
 pub fn normalize(addr: &str) -> Result<String, String> {
     let a = addr.trim();
@@ -178,6 +230,20 @@ pub fn unmount(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_labels() {
+        let l = |s: &str| label_of(s);
+        assert_eq!(l("sftp:host=10.0.0.5,user=son").as_deref(), Some("son@10.0.0.5"));
+        assert_eq!(l("sftp:host=vps,port=2222,user=son").as_deref(), Some("son@vps:2222"));
+        assert_eq!(l("smb-share:server=nas,share=t%C3%A0i%20li%E1%BB%87u").as_deref(), Some("nas/tài liệu"));
+        assert_eq!(l("dav:host=cloud,ssl=true,prefix=%2Fremote.php%2Fdav").as_deref(), Some("cloud/remote.php/dav"));
+        assert_eq!(l("ftp:host=100%").as_deref(), Some("100%"));
+        assert_eq!(l("thư mục"), None);
+        assert_eq!(l("cdda:"), None);
+        assert_eq!(mount_label(&gvfs_root().join("ftp:host=a")).as_deref(), Some("a"));
+        assert_eq!(mount_label(&gvfs_root().join("ftp:host=a/ftp:host=b")), None);
+    }
 
     #[test]
     fn addresses() {

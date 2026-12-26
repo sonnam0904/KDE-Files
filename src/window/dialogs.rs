@@ -13,6 +13,8 @@ pub(super) enum FormKind {
     BatchRename(Vec<PathBuf>),
     /// Ô 0 = địa chỉ máy chủ, ô 1 = mật khẩu.
     Connect,
+    /// Ô 0 = mật khẩu xác minh hai bước của Telegram.
+    TgPassword,
 }
 
 pub(super) struct FormState {
@@ -102,6 +104,15 @@ impl MainWindow {
                 }
             }
             FormKind::Connect => self.connect_server(vals[0].clone(), vals[1].clone(), false, window, cx),
+            FormKind::TgPassword => {
+                if vals[0].is_empty() {
+                    return self.form_error("Cần nhập mật khẩu".into(), cx);
+                }
+                self.dialog = None;
+                window.focus(&self.focus);
+                crate::tg::submit_password(vals[0].clone());
+                cx.notify();
+            }
         }
     }
 
@@ -227,6 +238,17 @@ impl MainWindow {
                     )
                     .child(label("Tên đăng nhập đặt trước dấu @. Gõ \"ten@may-chu\" không có tiền tố sẽ được hiểu là SFTP."));
                 ("Kết nối máy chủ".to_string(), if f.busy { "Đang kết nối…" } else { "Kết nối" }, None)
+            }
+            FormKind::TgPassword => {
+                let hint = match crate::tg::status() {
+                    crate::tg::Status::Password { hint, .. } if !hint.is_empty() => format!(" (gợi ý: {hint})"),
+                    _ => String::new(),
+                };
+                col = col
+                    .child(label(&format!("Tài khoản Telegram này bật xác minh hai bước. Nhập mật khẩu{hint}:")))
+                    .child(f.inputs[0].clone())
+                    .child(label("Mật khẩu chỉ dùng để xác minh với Telegram, không được lưu lại.").mt(px(4.)));
+                ("Xác minh hai bước".to_string(), "Đăng nhập", None)
             }
         };
         if f.error.is_some() {

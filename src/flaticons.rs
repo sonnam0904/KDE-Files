@@ -174,6 +174,8 @@ fn glyph_for(name: &str) -> Option<&'static str> {
         "drive-removable-media" | "media-removable" => "usb",
         "network-server" => "server",
         "network-workgroup" => "network",
+        "folder-cloud" => "cloud",
+        "upload" => "upload",
         _ => return None,
     })
 }
@@ -402,7 +404,7 @@ mod tests {
             "color-management", "compass", "application-exit", "media-eject", "download", "unknown", "user-home",
             "user-desktop", "folder-documents", "folder-download", "folder-music", "folder-pictures", "folder-videos",
             "folder-templates", "folder-public", "folder-root", "drive-harddisk", "drive-removable-media",
-            "network-server", "network-workgroup", "user-trash",
+            "network-server", "network-workgroup", "user-trash", "folder-cloud", "upload",
         ];
         for n in names {
             let l = glyph_for(n).unwrap_or_else(|| panic!("chưa ánh xạ {n}"));

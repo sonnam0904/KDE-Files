@@ -289,6 +289,16 @@ pub fn read_dir(dir: &Path) -> Result<Vec<Entry>, String> {
             }
         }
     }
+    // Thư mục "Mạng": hiện `son@10.0.0.5` thay cho tên thô của GVfs (đường dẫn giữ nguyên).
+    #[cfg(target_os = "linux")]
+    if dir == crate::net::gvfs_root() {
+        for e in &mut entries {
+            if let Some(label) = crate::net::mount_label(&e.path) {
+                e.key = label.to_lowercase().into_boxed_str();
+                e.name = label.into();
+            }
+        }
+    }
     Ok(entries)
 }
 
