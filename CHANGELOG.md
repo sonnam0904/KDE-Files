@@ -1,3 +1,14 @@
+## [1.5.0](https://github.com/sonnam0904/KDE-Files/compare/v1.4.0...v1.5.0) (2026-12-26)
+
+### Features
+
+* Add Telegram drive and a friendlier Network view ([4b5376e](https://github.com/sonnam0904/KDE-Files/commit/4b5376e162560af6932ee3657c4e93d1cf7b6afb))
+
+### Bug Fixes
+
+* Keep the "Show in folder" service when restarting KDE Files ([99d6e67](https://github.com/sonnam0904/KDE-Files/commit/99d6e67cfb84b823d0be07ab0c3dd8e638b4e37e))
+* Run executables on double-click instead of silently doing nothing ([7c2913c](https://github.com/sonnam0904/KDE-Files/commit/7c2913cd130749531e1553b88935b387584f78f4))
+
 ## [1.4.0](https://github.com/sonnam0904/KDE-Files/compare/v1.3.2...v1.4.0) (2026-12-25)
 
 ### Features
