@@ -4,8 +4,8 @@
 #   1. version : semantic-release (dry-run) tính phiên bản kế tiếp từ các commit
 #                (fix: → patch, feat: → minor, feat!/BREAKING CHANGE → major).
 #                Không có commit nào cần phát hành → dừng, không build.
-#   2. build   : build song song .deb + .rpm (Linux), .zip chứa .exe (Windows),
-#                .dmg + .zip universal x86_64/arm64 (macOS).
+#   2. build   : build song song .deb + .rpm (Linux), .zip chứa .exe (Windows).
+#                (Bản macOS .dmg + .zip universal x86_64/arm64 đang tạm tắt, xem ma trận build.)
 #   3. release : tạo tag vX.Y.Z, GitHub Release kèm các gói, cập nhật CHANGELOG.md
 #                và version trong Cargo.toml (commit "chore(release): … [skip ci]").
 name: Release
@@ -72,9 +72,11 @@ jobs:
           - name: Windows (.zip)
             os: windows-latest
             kind: windows
-          - name: macOS universal (.dmg, .zip)
-            os: macos-15
-            kind: macos
+          # Tạm bỏ bản macOS: bỏ dấu # ở ba dòng dưới để bật lại. Các bước "macOS" bên dưới vẫn giữ
+          # nguyên; chúng chỉ chạy khi có mục này trong ma trận.
+          # - name: macOS universal (.dmg, .zip)
+          #   os: macos-15
+          #   kind: macos
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
